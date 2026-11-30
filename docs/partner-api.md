@@ -4,7 +4,7 @@
 
 Organizaciones externas (agencias, OTAs, etc.) consultan la disponibilidad de las **propiedades temporales** (`Property` con Cloudbeds) y **solicitan reservas y cancelaciones** usando una API key. Las propiedades flex no entran.
 
-Como la integración con Cloudbeds es de solo lectura, las reservas **no se crean automáticamente**: el partner manda una solicitud, se notifica a los admins, un admin la carga a mano en Cloudbeds y registra el resultado en el panel.
+Weflex hace de intermediario con el **gateway de Cloudbeds**: cuando el partner pide una reserva o una cancelación, Weflex la crea o cancela en Cloudbeds a través del gateway y le devuelve el resultado. Si la propiedad no está en el gateway, el precio no coincide o el gateway falla, la solicitud queda para que un admin la cargue a mano en Cloudbeds y registre el resultado en el panel (el flujo anterior).
 
 No hay facturación por uso ni límites de consumo en esta etapa. Sí se registran métricas de cada request.
 
@@ -87,6 +87,7 @@ Quitar a un miembro borra su membresía y el rol `API_CLIENT`, y cierra sus sesi
 | POST | `/admin/api-bookings/:id/confirm` | `{ cloudbedsReservationId, adminNotes? }` |
 | POST | `/admin/api-bookings/:id/reject` | `{ reason }` |
 | POST | `/admin/api-bookings/:id/confirm-cancellation` | `{ adminNotes? }` |
+| POST | `/admin/api-bookings/:id/gateway-retry` | Crear (o cancelar) en Cloudbeds por el gateway |
 
 ---
 
@@ -111,23 +112,41 @@ Ejemplo: reserva de 100 con 15% → el partner cobra 15, Weflex cobra 85.
 1. Rechaza si la comisión supera el total (400).
 2. Si viene `externalReference` y ya existe para la organización, devuelve la existente (idempotencia; también cubre la carrera por el índice único).
 3. Vuelve a consultar disponibilidad. Si la moneda no coincide → 400. Si la habitación (`roomTypeId` y, si viene, `rateId`) no está o `remaining < 1` → 409.
-4. Guarda la solicitud en `PENDING` con la cotización y notifica a todos los admins (`NotificationsService.sendToRole('ADMIN')`: in-app, push y email según preferencias) con link a `/admin/api-reservas?id=…`.
+4. Guarda la solicitud en `PENDING` con la cotización.
+   - Si el gateway de Cloudbeds está configurado, el precio coincide y la propiedad está en el gateway con escrituras habilitadas → `gatewayState = CREATE` y la crea el gateway (ver abajo).
+   - Si no → flujo manual: notifica a todos los admins (`NotificationsService.sendToRole('ADMIN')`: in-app, push y email según preferencias) con link a `/admin/api-reservas?id=…`.
+
+### Gateway de Cloudbeds (`gateway/`)
+
+Weflex es intermediario: el partner le habla a Weflex y Weflex le pega al gateway de Cloudbeds (`/v1`, header `x-api-key`). Por ahora **solo lo usa la Partner API**; el resto de la plataforma sigue igual.
+
+- `CloudbedsGatewayClient`: cliente HTTP (timeout 150 s, como recomienda el gateway). La propiedad de Weflex se cruza **sola** con la del gateway: `cloudbedsWidgetPropertyId` es el mismo número que el gateway muestra en `cloudbedsUrl` (`…/connect/179484`). La lista de propiedades se cachea 5 min y el catálogo 10 min. La categoría se busca por nombre (`roomName`) ignorando mayúsculas y acentos.
+- `PartnerBookingSyncService`: procesa las solicitudes con `gatewayState` `CREATE` o `CANCEL`. El request del partner espera hasta 25 s el resultado (`settle`); si tarda más, sigue en segundo plano y un cron (cada minuto) reintenta las pendientes. Cada intento reserva la fila 4 min (`gatewayNextAttemptAt`) para que no se procese dos veces.
+- **Crear:** cotiza en el gateway y, si el total difiere de `finalPrice` en más de 1, no la crea (marca `priceMismatch` y pasa al admin). Si coincide, `POST /reservations` con `idempotency-key` = ID de la solicitud, sin correo al huésped (`sendConfirmationEmail: false`). País del huésped: `guest.nationality` o `CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY`. Al confirmar guarda `cloudbedsReservationId` = `reservationNumber` (el que ve el huésped, que es el `confirmationCode` del partner) y `gatewayReservationId` = ID interno (para cancelar). Las notas y el documento del huésped no se mandan a Cloudbeds.
+- **Cancelar:** `POST /reservations/{gatewayReservationId}/cancel` sin correo al huésped. Solo para reservas que creó el gateway; las creadas a mano se siguen cancelando a mano.
+- **Resultados:**
+  - `NOT_AVAILABLE`, `OCCUPANCY_EXCEEDED`, `INVALID_INPUT`, `REJECTED` al crear → `REJECTED` con el motivo para el partner.
+  - `RESULT_UNKNOWN`, `TIMEOUT`, `IDEMPOTENCY_IN_PROGRESS`, `AUTH_REQUIRED`, `INTERNAL`, 5xx o error de red → reintento a los 30 s, 1, 2, 5, 10, 20 y 30 min, siempre con la misma clave (el gateway concilia: no duplica).
+  - Cualquier otro (`UI_CHANGED`, `WRITES_DISABLED`, `ROOM_TYPE_NOT_FOUND`, `NOT_CANCELLABLE`, propiedad fuera del gateway, precio distinto) o reintentos agotados → `gatewayState = FAILED`, se avisa a los admins y la solicitud sigue a mano.
+- Cada resultado queda en auditoría (`ActivityLog` con `actorId` null y `via: cloudbeds-gateway`), dispara el webhook y el email a la organización, y avisa a los admins.
+- Mientras `gatewayState` es `CREATE`/`CANCEL`, el admin no puede confirmar, rechazar ni confirmar cancelación a mano (409). Con `FAILED` (o en una manual) puede seguir a mano o **reintentar por el gateway** (`POST /admin/api-bookings/:id/gateway-retry`).
+- El partner puede cancelar una `PENDING` del gateway solo si todavía no se envió (`gatewaySubmittedAt` null y sin intento en curso); si no, 409 y reintenta cuando quede `CONFIRMED`.
 
 ### Estados
 
 ```
-PENDING ──confirm (admin)──▶ CONFIRMED ──cancel (partner)──▶ CANCELLATION_REQUESTED ──confirm-cancellation (admin)──▶ CANCELLED
+PENDING ──confirm (admin o gateway)──▶ CONFIRMED ──cancel (partner)──▶ CANCELLATION_REQUESTED ──confirm-cancellation (admin o gateway)──▶ CANCELLED
    │                                                                                        
-   ├──reject (admin)──▶ REJECTED
+   ├──reject (admin o gateway)──▶ REJECTED
    └──cancel (partner)──▶ CANCELLED   (todavía no se había creado en Cloudbeds; se avisa al admin igual)
 ```
 
 - Las transiciones son atómicas (`updateMany` con el estado esperado): si dos admins actúan a la vez, el segundo recibe 409.
 - Cancelar dos veces no tiene efecto. No se puede cancelar una `REJECTED`.
 - Cada acción del admin queda en auditoría (`ActivityLog`) y se avisa por email al `contactEmail` de la organización (con el código de Cloudbeds y el monto a cobrar si se confirma, o el motivo si se rechaza).
-- No hay webhooks hacia el partner: consulta el estado por polling.
-
 ### Operación del admin
+
+Con el gateway, la mayoría no requiere nada: llegan avisos informativos ("Reserva de {organización} creada/cancelada en Cloudbeds"). Si llega "No se pudo crear/cancelar en Cloudbeds…", abrir la solicitud, leer el error y **Reintentar por el gateway** o seguir a mano:
 
 1. Llega la notificación "Nueva reserva de {organización} para crear en Cloudbeds".
 2. En `/admin/api-reservas` abre la solicitud. Si dice **Revisar precio**, compara el total con la cotización antes de seguir.
@@ -136,6 +155,16 @@ PENDING ──confirm (admin)──▶ CONFIRMED ──cancel (partner)──▶
 5. Para cancelaciones: cancelar en Cloudbeds y **Confirmar cancelación**.
 
 ---
+
+## Webhook de estados
+
+Cada cambio de estado de una solicitud (`CONFIRMED`, `REJECTED`, `CANCELLATION_REQUESTED`, `CANCELLED`) se envía como `POST` a la URL que la organización tenga configurada. El admin la carga en el detalle de la organización (`PUT /admin/api-clients/:id/webhook` con `url` https y `secret` de 32+ caracteres). La creación (`PENDING`) no se avisa porque el partner ya la recibe en la respuesta.
+
+- **Body:** `{ "event": "booking.status_changed", "data": <igual que GET /partner/bookings/{id}, sin guest ni notes>, "timestamp": <updatedAt ISO> }`.
+- **Firma:** `X-Weflex-Timestamp` (segundos Unix) y `X-Weflex-Signature: v1=<hex HMAC-SHA256 de "<timestamp>.<body>">`. Cada intento lleva timestamp y firma nuevos; el body es siempre el mismo.
+- **Outbox:** el evento se guarda en `partner_webhook_deliveries` en la misma transacción que el cambio de estado, se intenta enviar enseguida y un cron (cada minuto) reintenta los pendientes.
+- **Reintentos:** ante un timeout (15 s), un error de red, un 429 o un 5xx, con esperas de 1 min, 5 min, 30 min, 2 h y 6 h (6 intentos en total). Otro 4xx falla enseguida, sin reintento. Si un envío falla definitivamente, se avisa a los admins y se puede reintentar desde el panel (`POST /admin/api-clients/:id/webhook/deliveries/:deliveryId/retry`).
+- **Secreto:** se guarda cifrado (AES-256-GCM) con `PARTNER_WEBHOOK_KEY` o, si falta, `JWT_SECRET`. Si se cambia esa clave, hay que volver a cargar los secretos.
 
 ## Métricas de uso
 
@@ -161,7 +190,7 @@ No hay retención automática todavía: conviene agregar un cron que borre event
 | `api_usage_events` | Log crudo de requests para métricas (sin FKs) |
 | `partner_booking_requests` | Solicitudes de reserva/cancelación con huésped, precios y estado |
 
-Migraciones: `20261109120000_partner_api`, `20261109140000_partner_api_optional_rpm_limit`, `20261110120000_partner_api_members` (crea también el rol `API_CLIENT`), `20261110180000_partner_booking_requests`.
+Migraciones: `20261109120000_partner_api`, `20261109140000_partner_api_optional_rpm_limit`, `20261110120000_partner_api_members` (crea también el rol `API_CLIENT`), `20261110180000_partner_booking_requests`, `20261127120000_partner_webhooks`, `20261130120000_partner_bookings_gateway` (columnas `gateway_*` y enum `PartnerGatewayState`).
 
 ## Configuración
 
@@ -169,4 +198,8 @@ Migraciones: `20261109120000_partner_api`, `20261109140000_partner_api_optional_
 |---|---|
 | `FRONTEND_URL` | Base de los links de invitación (en producción, el dominio real) |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Envío de invitaciones y avisos |
+| `CLOUDBEDS_GATEWAY_URL` | URL base del gateway (ej. `https://gateway.cefeherrera.dev`). Vacía = reservas solo a mano |
+| `CLOUDBEDS_GATEWAY_API_KEY` | Clave `cbgw_…` con alcance `write` (y limitada a las propiedades de Weflex, si se quiere) |
+| `CLOUDBEDS_GATEWAY_SOURCE` | Fuente de la reserva en Cloudbeds (opcional; vacía = la predeterminada de cada propiedad) |
+| `CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY` | País del huésped si el partner no manda `nationality` (default `Argentina`) |
 | `NEXT_PUBLIC_PARTNER_API_URL` (front) | URL que muestra la documentación al partner (default `https://deptoflex-back.vercel.app/api/v1`) |

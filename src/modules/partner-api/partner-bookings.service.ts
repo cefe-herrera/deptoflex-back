@@ -12,6 +12,8 @@ import { EmailService } from '../email/email.service';
 import { AuditService } from '../../common/services/audit.service';
 import type { ExternalRequestLogContext } from '../cloudbeds/external-request.types';
 import { PartnerApiService } from './partner-api.service';
+import { PartnerWebhooksService } from './webhooks/partner-webhooks.service';
+import { CloudbedsGatewayClient } from './gateway/cloudbeds-gateway.client';
 import type { ApiClientContext, ApiUsageMeta } from './partner-api.types';
 import type {
   AdminListPartnerBookingsQueryDto,
@@ -27,7 +29,7 @@ import type {
  * Ej.: reserva 100, comisión 15% → el partner cobra 15, nosotros 85.
  */
 /** Diferencia tolerada entre el precio final y nuestra cotización (redondeos). */
-const PRICE_TOLERANCE = 1;
+export const PRICE_TOLERANCE = 1;
 const ADMIN_URL = '/admin/api-reservas';
 
 const WITH_RELATIONS = {
@@ -35,7 +37,7 @@ const WITH_RELATIONS = {
   client: { select: { id: true, name: true, contactEmail: true } },
 } satisfies Prisma.PartnerBookingRequestInclude;
 
-type BookingWithRelations = Prisma.PartnerBookingRequestGetPayload<{
+export type BookingWithRelations = Prisma.PartnerBookingRequestGetPayload<{
   include: typeof WITH_RELATIONS;
 }>;
 
@@ -55,9 +57,21 @@ const commissionRate = (total: Prisma.Decimal, commission: Prisma.Decimal) =>
     : null;
 
 /**
- * Solicitudes de reserva y cancelación de partners. No se integran con
- * Cloudbeds: se notifica al admin, que crea/cancela la reserva a mano y
- * registra el resultado acá.
+ * La gestiona el admin a mano (no hay operación del gateway en curso). Las que
+ * están en CREATE/CANCEL las está procesando `PartnerBookingSyncService`.
+ */
+const NOT_IN_GATEWAY: Prisma.PartnerBookingRequestWhereInput = {
+  OR: [{ gatewayState: null }, { gatewayState: { in: ['DONE', 'FAILED'] } }],
+};
+const IN_GATEWAY = new Set(['CREATE', 'CANCEL']);
+
+/**
+ * Solicitudes de reserva y cancelación de partners.
+ *
+ * Si la propiedad está en el gateway de Cloudbeds, Weflex crea y cancela la
+ * reserva ahí (`PartnerBookingSyncService`, campo `gatewayState`). Si no, o
+ * si el gateway falla de forma definitiva, se notifica al admin, que la
+ * gestiona a mano y registra el resultado acá.
  */
 @Injectable()
 export class PartnerBookingsService {
@@ -69,6 +83,8 @@ export class PartnerBookingsService {
     private readonly notifications: NotificationsService,
     private readonly email: EmailService,
     private readonly audit: AuditService,
+    private readonly webhooks: PartnerWebhooksService,
+    private readonly gateway: CloudbedsGatewayClient,
   ) {}
 
   // ─── Partner ────────────────────────────────────────────────────────────────
@@ -134,6 +150,10 @@ export class PartnerBookingsService {
     const priceMismatch =
       quotedPrice != null &&
       Math.abs(pricing.finalPrice - quotedPrice) > PRICE_TOLERANCE;
+    // Con el precio en duda no se crea sola: la revisa el admin.
+    const gateway = priceMismatch
+      ? null
+      : await this.gatewayPropertyFor(dto.propertyId);
 
     let booking: BookingWithRelations;
     try {
@@ -164,6 +184,11 @@ export class PartnerBookingsService {
           netPrice,
           quotedPrice,
           priceMismatch,
+          ...(gateway && {
+            gatewayState: 'CREATE',
+            gatewayPropertyCode: gateway.code,
+            gatewayNextAttemptAt: new Date(),
+          }),
         },
         include: WITH_RELATIONS,
       });
@@ -189,7 +214,8 @@ export class PartnerBookingsService {
       throw err;
     }
 
-    this.notifyAdmins(booking, 'created');
+    // Las que gestiona el gateway se avisan al admin cuando se crean (o fallan).
+    if (!booking.gatewayState) this.notifyAdmins(booking, 'created');
     return this.toPartner(booking);
   }
 
@@ -224,6 +250,31 @@ export class PartnerBookingsService {
           'La solicitud fue rechazada: no hay nada que cancelar',
         );
       case 'PENDING': {
+        if (booking.gatewayState === 'CREATE') {
+          // Se cancela solo si el gateway todavía no empezó a crearla.
+          const updated = await this.transition(
+            booking.id,
+            'PENDING',
+            {
+              status: 'CANCELLED',
+              cancellationReason: reason,
+              cancellationRequestedAt: now,
+              cancelledAt: now,
+              gatewayState: 'DONE',
+              gatewayNextAttemptAt: null,
+            },
+            'La reserva se está creando en Cloudbeds. Consultá su estado en unos segundos y, si quedó confirmada, volvé a pedir la cancelación.',
+            {
+              gatewayState: 'CREATE',
+              gatewaySubmittedAt: null,
+              OR: [
+                { gatewayNextAttemptAt: null },
+                { gatewayNextAttemptAt: { lte: now } },
+              ],
+            },
+          );
+          return this.toPartner(updated);
+        }
         // Todavía no se creó en Cloudbeds: se cancela directo y se avisa al admin.
         const updated = await this.transition(
           booking.id,
@@ -240,6 +291,29 @@ export class PartnerBookingsService {
         return this.toPartner(updated);
       }
       case 'CONFIRMED': {
+        if (
+          booking.gatewayState === 'DONE' &&
+          booking.gatewayReservationId &&
+          booking.gatewayPropertyCode
+        ) {
+          // La creó el gateway: también la cancela el gateway.
+          const updated = await this.transition(
+            booking.id,
+            'CONFIRMED',
+            {
+              status: 'CANCELLATION_REQUESTED',
+              cancellationReason: reason,
+              cancellationRequestedAt: now,
+              gatewayState: 'CANCEL',
+              gatewayAttempts: 0,
+              gatewayNextAttemptAt: now,
+              gatewaySubmittedAt: null,
+              gatewayLastError: null,
+            },
+            'La solicitud cambió de estado; volvé a consultarla',
+          );
+          return this.toPartner(updated);
+        }
         const updated = await this.transition(
           booking.id,
           'CONFIRMED',
@@ -299,6 +373,7 @@ export class PartnerBookingsService {
     adminNotes: string | undefined,
     actorId: string,
   ) {
+    await this.assertNotInGateway(id);
     const updated = await this.transition(
       id,
       'PENDING',
@@ -310,12 +385,14 @@ export class PartnerBookingsService {
         handledById: actorId,
       },
       'Solo se pueden confirmar solicitudes pendientes',
+      NOT_IN_GATEWAY,
     );
     await this.afterAdminAction(updated, actorId, 'PARTNER_BOOKING_CONFIRMED');
     return this.toAdmin(updated);
   }
 
   async reject(id: string, reason: string, actorId: string) {
+    await this.assertNotInGateway(id);
     const updated = await this.transition(
       id,
       'PENDING',
@@ -326,6 +403,7 @@ export class PartnerBookingsService {
         handledById: actorId,
       },
       'Solo se pueden rechazar solicitudes pendientes',
+      NOT_IN_GATEWAY,
     );
     await this.afterAdminAction(updated, actorId, 'PARTNER_BOOKING_REJECTED');
     return this.toAdmin(updated);
@@ -336,6 +414,7 @@ export class PartnerBookingsService {
     adminNotes: string | undefined,
     actorId: string,
   ) {
+    await this.assertNotInGateway(id);
     const updated = await this.transition(
       id,
       'CANCELLATION_REQUESTED',
@@ -346,6 +425,7 @@ export class PartnerBookingsService {
         handledById: actorId,
       },
       'No hay una cancelación pendiente para esta solicitud',
+      NOT_IN_GATEWAY,
     );
     await this.afterAdminAction(
       updated,
@@ -355,29 +435,190 @@ export class PartnerBookingsService {
     return this.toAdmin(updated);
   }
 
+  /**
+   * Pide al gateway que (re)intente la operación pendiente: crear una
+   * solicitud `PENDING` (la que falló, o una manual que el admin ya revisó) o
+   * cancelar una `CANCELLATION_REQUESTED` que había creado el gateway.
+   * Usa el mismo `idempotency-key` (el ID de la solicitud): no duplica.
+   */
+  async retryGateway(id: string, actorId: string) {
+    if (!this.gateway.enabled) {
+      throw new BadRequestException(
+        'El gateway de Cloudbeds no está configurado',
+      );
+    }
+    const booking = await this.prisma.partnerBookingRequest.findUnique({
+      where: { id },
+      select: {
+        status: true,
+        gatewayState: true,
+        gatewayPropertyCode: true,
+        gatewayReservationId: true,
+      },
+    });
+    if (!booking) throw new NotFoundException('Solicitud no encontrada');
+    if (booking.gatewayState && IN_GATEWAY.has(booking.gatewayState)) {
+      throw new ConflictException('Ya se está procesando en el gateway');
+    }
+
+    let operation: 'CREATE' | 'CANCEL';
+    if (booking.status === 'PENDING') {
+      operation = 'CREATE';
+    } else if (
+      booking.status === 'CANCELLATION_REQUESTED' &&
+      booking.gatewayReservationId &&
+      booking.gatewayPropertyCode
+    ) {
+      operation = 'CANCEL';
+    } else {
+      throw new ConflictException(
+        booking.status === 'CANCELLATION_REQUESTED'
+          ? 'La reserva se creó a mano: cancelala en Cloudbeds y confirmá la cancelación'
+          : 'No hay nada para enviar al gateway en este estado',
+      );
+    }
+
+    const { count } = await this.prisma.partnerBookingRequest.updateMany({
+      where: { ...NOT_IN_GATEWAY, id, status: booking.status },
+      data: {
+        gatewayState: operation,
+        gatewayAttempts: 0,
+        gatewayNextAttemptAt: new Date(),
+        gatewayLastError: null,
+      },
+    });
+    if (count === 0) {
+      throw new ConflictException('La solicitud cambió; volvé a consultarla');
+    }
+    await this.audit.log({
+      actorId,
+      entityType: 'PartnerBookingRequest',
+      entityId: id,
+      action: 'PARTNER_BOOKING_GATEWAY_RETRY',
+      metadata: { operation },
+    });
+  }
+
+  // ─── Gateway (los usa PartnerBookingSyncService) ────────────────────────────
+
+  /** Después de que el gateway creó, rechazó o canceló la reserva. */
+  async afterGatewayAction(
+    booking: BookingWithRelations,
+    action: string,
+    metadata: Record<string, string | number | boolean | null> = {},
+  ) {
+    await this.audit.log({
+      actorId: null,
+      entityType: 'PartnerBookingRequest',
+      entityId: booking.id,
+      action,
+      metadata: {
+        via: 'cloudbeds-gateway',
+        clientId: booking.clientId,
+        cloudbedsReservationId: booking.cloudbedsReservationId,
+        gatewayReservationId: booking.gatewayReservationId,
+        ...metadata,
+      },
+    });
+    this.notifyOrganization(booking);
+    if (booking.status === 'CONFIRMED') {
+      this.notifyAdmins(booking, 'gatewayCreated');
+    } else if (booking.status === 'CANCELLED') {
+      this.notifyAdmins(booking, 'gatewayCancelled');
+    }
+  }
+
+  /** El gateway no pudo de forma definitiva: sigue el admin a mano. */
+  async notifyGatewayFailure(id: string) {
+    const booking = await this.prisma.partnerBookingRequest.findUnique({
+      where: { id },
+      include: WITH_RELATIONS,
+    });
+    if (booking) this.notifyAdmins(booking, 'gatewayFailed');
+  }
+
   // ─── Internos ───────────────────────────────────────────────────────────────
 
-  /** Cambio de estado atómico: solo aplica si la solicitud sigue en `from`. */
-  private async transition(
+  /**
+   * Propiedad del gateway donde crear la reserva, o null si va por el flujo
+   * manual (gateway sin configurar, propiedad no cargada o de solo lectura).
+   * Si el gateway no responde se encola igual con `code: null`: el proceso
+   * la resuelve en el próximo intento.
+   */
+  private async gatewayPropertyFor(
+    propertyId: string,
+  ): Promise<{ code: string | null } | null> {
+    if (!this.gateway.enabled) return null;
+    const property = await this.prisma.property.findUnique({
+      where: { id: propertyId },
+      select: { cloudbedsWidgetPropertyId: true },
+    });
+    if (!property?.cloudbedsWidgetPropertyId) return null;
+    try {
+      const code = await this.gateway.resolvePropertyCode(
+        property.cloudbedsWidgetPropertyId,
+      );
+      return code ? { code } : null;
+    } catch (err) {
+      this.logger.warn(
+        `No se pudieron leer las propiedades del gateway: ${err}`,
+      );
+      return { code: null };
+    }
+  }
+
+  private async assertNotInGateway(id: string) {
+    const booking = await this.prisma.partnerBookingRequest.findUnique({
+      where: { id },
+      select: { gatewayState: true },
+    });
+    if (booking?.gatewayState && IN_GATEWAY.has(booking.gatewayState)) {
+      throw new ConflictException(
+        'Weflex la está procesando en Cloudbeds a través del gateway; esperá el resultado',
+      );
+    }
+  }
+
+  /**
+   * Cambio de estado atómico: solo aplica si la solicitud sigue en `from`.
+   * En la misma transacción encola el webhook `booking.status_changed` para
+   * la organización (si tiene uno configurado) y lo envía al confirmar.
+   */
+  async transition(
     id: string,
     from: PartnerBookingStatus,
     data: Prisma.PartnerBookingRequestUpdateManyMutationInput,
     conflictMessage: string,
+    extraWhere: Prisma.PartnerBookingRequestWhereInput = {},
   ): Promise<BookingWithRelations> {
     const exists = await this.prisma.partnerBookingRequest.findUnique({
       where: { id },
       select: { id: true },
     });
     if (!exists) throw new NotFoundException('Solicitud no encontrada');
-    const { count } = await this.prisma.partnerBookingRequest.updateMany({
-      where: { id, status: from },
-      data,
-    });
-    if (count === 0) throw new ConflictException(conflictMessage);
-    return this.prisma.partnerBookingRequest.findUniqueOrThrow({
-      where: { id },
-      include: WITH_RELATIONS,
-    });
+    const { booking, deliveryId } = await this.prisma.$transaction(
+      async (tx) => {
+        const { count } = await tx.partnerBookingRequest.updateMany({
+          where: { ...extraWhere, id, status: from },
+          data,
+        });
+        if (count === 0) throw new ConflictException(conflictMessage);
+        const booking = await tx.partnerBookingRequest.findUniqueOrThrow({
+          where: { id },
+          include: WITH_RELATIONS,
+        });
+        const deliveryId = await this.webhooks.enqueue(tx, {
+          clientId: booking.clientId,
+          bookingId: booking.id,
+          status: booking.status,
+          data: this.toWebhook(booking),
+          changedAt: booking.updatedAt,
+        });
+        return { booking, deliveryId };
+      },
+    );
+    this.webhooks.dispatch(deliveryId);
+    return booking;
   }
 
   private async findForClient(clientId: string, id: string) {
@@ -414,7 +655,13 @@ export class PartnerBookingsService {
   /** Aviso a todos los admins (in-app, push y email según preferencias). */
   private notifyAdmins(
     b: BookingWithRelations,
-    kind: 'created' | 'cancellationRequested' | 'cancelledBeforeConfirm',
+    kind:
+      | 'created'
+      | 'cancellationRequested'
+      | 'cancelledBeforeConfirm'
+      | 'gatewayCreated'
+      | 'gatewayCancelled'
+      | 'gatewayFailed',
   ) {
     const org = b.client.name;
     const payload = {
@@ -433,6 +680,28 @@ export class PartnerBookingsService {
         title: `${org} canceló una solicitud pendiente`,
         body: `${this.describe(b)}. Si ya la habías creado en Cloudbeds, cancelala allá.`,
       },
+      gatewayCreated: {
+        type: NotificationType.BOOKING_CONFIRMED,
+        title: `Reserva de ${org} creada en Cloudbeds`,
+        body: `${this.describe(b)} (Cloudbeds #${b.cloudbedsReservationId ?? '—'}). A cobrar al huésped ${b.currency} ${Number(b.netPrice)}${b.priceMismatch ? ' — revisar precio: Cloudbeds la creó con un total distinto al informado por el partner' : ''}.`,
+      },
+      gatewayCancelled: {
+        type: NotificationType.BOOKING_CANCELLED,
+        title: `Reserva de ${org} cancelada en Cloudbeds`,
+        body: `${this.describe(b)} (Cloudbeds #${b.cloudbedsReservationId ?? '—'}). Motivo: ${b.cancellationReason ?? ''}`,
+      },
+      gatewayFailed:
+        b.status === 'CANCELLATION_REQUESTED'
+          ? {
+              type: NotificationType.BOOKING_CANCELLATION_REQUESTED,
+              title: `No se pudo cancelar en Cloudbeds una reserva de ${org}`,
+              body: `${this.describe(b)} (Cloudbeds #${b.cloudbedsReservationId ?? '—'}). ${b.gatewayLastError ?? ''} Cancelala a mano y confirmá la cancelación, o reintentá desde el panel.`,
+            }
+          : {
+              type: NotificationType.BOOKING_CREATED,
+              title: `No se pudo crear en Cloudbeds una reserva de ${org}`,
+              body: `${this.describe(b)}. ${b.gatewayLastError ?? ''} Creala a mano y confirmala, o reintentá desde el panel.`,
+            },
     }[kind];
 
     this.notifications
@@ -514,6 +783,17 @@ export class PartnerBookingsService {
     };
   }
 
+  /**
+   * `data` del webhook: lo mismo que GET /partner/bookings/{id}, sin los datos
+   * del huésped (el partner ya los tiene y no los necesita en cada evento).
+   */
+  private toWebhook(b: BookingWithRelations) {
+    const data: Record<string, unknown> = { ...this.toPartner(b) };
+    delete data.guest;
+    delete data.notes;
+    return data;
+  }
+
   private toAdmin(b: BookingWithRelations) {
     return {
       ...this.toPartner(b),
@@ -524,6 +804,19 @@ export class PartnerBookingsService {
         priceMismatch: b.priceMismatch,
       },
       adminNotes: b.adminNotes,
+      /** Gestión automática vía el gateway de Cloudbeds (null = manual). */
+      gateway: b.gatewayState
+        ? {
+            state: b.gatewayState,
+            propertyCode: b.gatewayPropertyCode,
+            reservationId: b.gatewayReservationId,
+            total: money(b.gatewayTotal),
+            attempts: b.gatewayAttempts,
+            nextAttemptAt: b.gatewayNextAttemptAt,
+            submittedAt: b.gatewaySubmittedAt,
+            lastError: b.gatewayLastError,
+          }
+        : null,
       rejectedAt: b.rejectedAt,
       cancellationRequestedAt: b.cancellationRequestedAt,
     };

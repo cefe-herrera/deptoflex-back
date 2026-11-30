@@ -1514,6 +1514,8 @@ model ApiClient {
   members     ApiClientMember[]
   invitations ApiClientInvitation[]
   bookingRequests PartnerBookingRequest[]
+  webhook           ApiClientWebhook?
+  webhookDeliveries PartnerWebhookDelivery[]
 
   @@index([status])
   @@index([deletedAt])
@@ -1617,9 +1619,9 @@ model ApiClientInvitation {
 }
 
 /// Estado de una solicitud de reserva de un partner.
-/// PENDING → CONFIRMED (el admin la creó en Cloudbeds) | REJECTED.
+/// PENDING → CONFIRMED (creada en Cloudbeds por el gateway o por el admin) | REJECTED.
 /// PENDING → CANCELLED (el partner la cancela antes de que se cree).
-/// CONFIRMED → CANCELLATION_REQUESTED → CANCELLED (el admin la canceló en Cloudbeds).
+/// CONFIRMED → CANCELLATION_REQUESTED → CANCELLED (cancelada en Cloudbeds por el gateway o por el admin).
 enum PartnerBookingStatus {
   PENDING
   CONFIRMED
@@ -1628,8 +1630,19 @@ enum PartnerBookingStatus {
   CANCELLED
 }
 
+/// Operación pendiente contra el gateway de Cloudbeds.
+/// CREATE/CANCEL: hay que crear/cancelar la reserva (la procesa PartnerBookingSyncService).
+/// DONE: el gateway ya hizo lo suyo. FAILED: no se pudo de forma automática; sigue el admin a mano.
+enum PartnerGatewayState {
+  CREATE
+  CANCEL
+  DONE
+  FAILED
+}
+
 /// Solicitud de reserva enviada por una organización de la Partner API.
-/// No se crea en Cloudbeds automáticamente: un admin la carga a mano con estos datos.
+/// Si la propiedad está en el gateway de Cloudbeds, Weflex la crea y cancela ahí automáticamente;
+/// si no (o si el gateway falla), un admin la carga a mano con estos datos.
 model PartnerBookingRequest {
   id                String               @id @default(uuid()) @db.Uuid
   clientId          String               @map("client_id") @db.Uuid
@@ -1669,6 +1682,22 @@ model PartnerBookingRequest {
   priceMismatch     Boolean  @default(false) @map("price_mismatch")
 
   cloudbedsReservationId  String?   @map("cloudbeds_reservation_id") @db.VarChar(100)
+
+  /// Gestión automática vía el gateway de Cloudbeds (null = la gestiona el admin a mano).
+  gatewayState         PartnerGatewayState? @map("gateway_state")
+  /// Identificador de la propiedad en el gateway (ej. DFC).
+  gatewayPropertyCode  String?              @map("gateway_property_code") @db.VarChar(50)
+  /// ID interno de Cloudbeds (el que usa el gateway para cancelar). `cloudbedsReservationId` guarda el número que ve el huésped.
+  gatewayReservationId String?              @map("gateway_reservation_id") @db.VarChar(50)
+  /// Total con el que Cloudbeds creó la reserva.
+  gatewayTotal         Decimal?             @map("gateway_total") @db.Decimal(12, 2)
+  gatewayAttempts      Int                  @default(0) @map("gateway_attempts") @db.SmallInt
+  /// Próximo intento; mientras un intento está en curso se usa como reserva (lease).
+  gatewayNextAttemptAt DateTime?            @map("gateway_next_attempt_at") @db.Timestamptz
+  /// Primer envío de la operación actual al gateway: desde ahí el resultado puede ser incierto.
+  gatewaySubmittedAt   DateTime?            @map("gateway_submitted_at") @db.Timestamptz
+  gatewayLastError     String?              @map("gateway_last_error") @db.Text
+
   adminNotes              String?   @map("admin_notes") @db.Text
   rejectionReason         String?   @map("rejection_reason") @db.Text
   cancellationReason      String?   @map("cancellation_reason") @db.Text
@@ -1682,10 +1711,63 @@ model PartnerBookingRequest {
 
   client   ApiClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
   property Property  @relation(fields: [propertyId], references: [id])
+  webhookDeliveries PartnerWebhookDelivery[]
 
   @@unique([clientId, externalReference])
   @@index([status, createdAt(sort: Desc)])
   @@index([clientId, createdAt(sort: Desc)])
   @@index([propertyId])
+  @@index([gatewayState, gatewayNextAttemptAt], map: "partner_booking_requests_gateway_due_idx")
   @@map("partner_booking_requests")
+}
+
+/// Webhook de la organización: recibe un POST firmado por cada cambio de estado de sus solicitudes.
+model ApiClientWebhook {
+  clientId  String   @id @map("client_id") @db.Uuid
+  url       String   @db.VarChar(500)
+  /// Secreto HMAC compartido, cifrado (AES-256-GCM). Nunca se devuelve por la API.
+  secretEnc String   @map("secret_enc") @db.Text
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  client ApiClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@map("api_client_webhooks")
+}
+
+enum PartnerWebhookDeliveryState {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+/// Outbox de eventos `booking.status_changed`. Se crea en la misma transacción que el cambio de estado.
+model PartnerWebhookDelivery {
+  id             String                      @id @default(uuid()) @db.Uuid
+  clientId       String                      @map("client_id") @db.Uuid
+  bookingId      String                      @map("booking_id") @db.Uuid
+  event          String                      @db.VarChar(50)
+  /// Estado de la solicitud que informa el evento.
+  bookingStatus  PartnerBookingStatus        @map("booking_status")
+  /// Body JSON exacto que se envía (se firma tal cual en cada intento).
+  payload        String                      @db.Text
+  state          PartnerWebhookDeliveryState @default(PENDING)
+  attempts       Int                         @default(0) @db.SmallInt
+  nextAttemptAt  DateTime?                   @default(now()) @map("next_attempt_at") @db.Timestamptz
+  lastAttemptAt  DateTime?                   @map("last_attempt_at") @db.Timestamptz
+  lastStatusCode Int?                        @map("last_status_code") @db.SmallInt
+  lastError      String?                     @map("last_error") @db.Text
+  /// Respuesta del receptor (truncada).
+  lastResponse   String?                     @map("last_response") @db.Text
+  deliveredAt    DateTime?                   @map("delivered_at") @db.Timestamptz
+  createdAt      DateTime                    @default(now()) @map("created_at") @db.Timestamptz
+
+  client  ApiClient             @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  booking PartnerBookingRequest @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([state, nextAttemptAt])
+  @@index([clientId, createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@map("partner_webhook_deliveries")
 }

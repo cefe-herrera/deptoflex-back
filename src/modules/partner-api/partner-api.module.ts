@@ -17,6 +17,10 @@ import { ApiRateLimiterService } from './api-rate-limiter.service';
 import { ApiUsageService } from './api-usage.service';
 import { ApiKeyGuard } from './guards/api-key.guard';
 import { ApiUsageInterceptor } from './api-usage.interceptor';
+import { PartnerWebhooksService } from './webhooks/partner-webhooks.service';
+import { AdminPartnerWebhooksController } from './webhooks/admin-partner-webhooks.controller';
+import { CloudbedsGatewayClient } from './gateway/cloudbeds-gateway.client';
+import { PartnerBookingSyncService } from './gateway/partner-booking-sync.service';
 
 /**
  * Partner API: acceso de terceros por API key a la disponibilidad de
@@ -30,6 +34,7 @@ import { ApiUsageInterceptor } from './api-usage.interceptor';
     ApiPortalController,
     ApiInvitationsController,
     AdminPartnerBookingsController,
+    AdminPartnerWebhooksController,
   ],
   providers: [
     PartnerApiService,
@@ -41,6 +46,9 @@ import { ApiUsageInterceptor } from './api-usage.interceptor';
     ApiUsageService,
     ApiKeyGuard,
     ApiUsageInterceptor,
+    PartnerWebhooksService,
+    CloudbedsGatewayClient,
+    PartnerBookingSyncService,
   ],
 })
 export class PartnerApiModule {}

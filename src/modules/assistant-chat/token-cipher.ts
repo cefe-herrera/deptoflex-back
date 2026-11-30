@@ -14,12 +14,13 @@ const VERSION = 'v1';
 export class TokenCipher {
   private readonly key: Buffer;
 
-  /** `secret`: WESPEAK_TOKEN_KEY o, si falta, JWT_SECRET. La clave real se deriva con HKDF. */
-  constructor(secret: string) {
+  /**
+   * `secret`: WESPEAK_TOKEN_KEY o, si falta, JWT_SECRET. La clave real se deriva con HKDF.
+   * `purpose` separa claves por uso (el default mantiene los tokens de WeSpeak existentes).
+   */
+  constructor(secret: string, purpose = 'wespeak-session-token') {
     if (!secret) throw new Error('TokenCipher necesita un secreto');
-    this.key = Buffer.from(
-      hkdfSync('sha256', secret, 'weflex', 'wespeak-session-token', 32),
-    );
+    this.key = Buffer.from(hkdfSync('sha256', secret, 'weflex', purpose, 32));
   }
 
   encrypt(plain: string): string {

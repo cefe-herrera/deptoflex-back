@@ -52,5 +52,19 @@ export const validationSchema = Joi.object({
   WESPEAK_WIDGET_ID: Joi.string().allow('').default(''),
   WESPEAK_TOKEN_KEY: Joi.string().allow('').default(''),
 
+  /** Clave para cifrar los secretos de webhooks de la Partner API. Si falta, se usa JWT_SECRET. */
+  PARTNER_WEBHOOK_KEY: Joi.string().allow('').default(''),
+
+  /**
+   * Gateway de Cloudbeds: Weflex crea y cancela por ahí las reservas de la Partner API.
+   * Sin URL o sin clave (alcance `write`), las reservas siguen el flujo manual del admin.
+   */
+  CLOUDBEDS_GATEWAY_URL: Joi.string().trim().empty('').uri({ scheme: ['http', 'https'] }).optional(),
+  CLOUDBEDS_GATEWAY_API_KEY: Joi.string().allow('').default(''),
+  /** Fuente de la reserva en Cloudbeds. Vacío = la predeterminada de cada propiedad en el gateway. */
+  CLOUDBEDS_GATEWAY_SOURCE: Joi.string().allow('').default(''),
+  /** País del huésped cuando el partner no manda `nationality` (nombre en español, como en Cloudbeds). */
+  CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY: Joi.string().allow('').default('Argentina'),
+
   BOOKINGS_REQUIRE_APPROVED_AMBASSADOR: Joi.boolean().default(false),
 });

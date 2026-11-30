@@ -78,7 +78,7 @@ const row = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-function makeService() {
+function makeService(gatewayEnabled = false) {
   const prisma = {
     partnerBookingRequest: {
       findUnique: jest.fn(),
@@ -91,19 +91,47 @@ function makeService() {
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       groupBy: jest.fn(),
     },
+    property: {
+      findUnique: jest.fn().mockResolvedValue({
+        cloudbedsWidgetPropertyId: '179484',
+      }),
+    },
+    $transaction: jest.fn(),
   };
+  prisma.$transaction.mockImplementation((fn: (tx: unknown) => unknown) =>
+    fn(prisma),
+  );
   const partner = { availability: jest.fn().mockResolvedValue(availability()) };
   const notifications = { sendToRole: jest.fn().mockResolvedValue([]) };
   const email = { sendNotificationEmail: jest.fn().mockResolvedValue(true) };
   const audit = { log: jest.fn() };
+  const webhooks = {
+    enqueue: jest.fn().mockResolvedValue('d1'),
+    dispatch: jest.fn(),
+  };
+  const gateway = {
+    enabled: gatewayEnabled,
+    resolvePropertyCode: jest.fn().mockResolvedValue('DFC'),
+  };
   const service = new PartnerBookingsService(
     prisma as never,
     partner as never,
     notifications as never,
     email as never,
     audit as never,
+    webhooks as never,
+    gateway as never,
   );
-  return { service, prisma, partner, notifications, email };
+  return {
+    service,
+    prisma,
+    partner,
+    notifications,
+    email,
+    webhooks,
+    gateway,
+    audit,
+  };
 }
 
 describe('PartnerBookingsService', () => {
@@ -258,14 +286,32 @@ describe('PartnerBookingsService', () => {
   });
 
   describe('admin', () => {
-    it('confirmar avisa a la organización por email', async () => {
-      const { service, prisma, email } = makeService();
+    it('confirmar avisa a la organización por email y por webhook', async () => {
+      const { service, prisma, email, webhooks } = makeService();
       prisma.partnerBookingRequest.findUnique.mockResolvedValue({ id: 'b1' });
       prisma.partnerBookingRequest.findUniqueOrThrow.mockResolvedValue(
         row({ status: 'CONFIRMED', cloudbedsReservationId: 'CB-123' }),
       );
       const res = await service.confirm('b1', 'CB-123', undefined, 'admin');
       expect(res.confirmationCode).toBe('CB-123');
+      expect(webhooks.enqueue).toHaveBeenCalledWith(
+        prisma,
+        expect.objectContaining({
+          clientId: 'c1',
+          bookingId: 'b1',
+          status: 'CONFIRMED',
+          data: expect.objectContaining({
+            id: 'b1',
+            status: 'CONFIRMED',
+            confirmationCode: 'CB-123',
+          }) as unknown,
+        }),
+      );
+      const { data } = (
+        webhooks.enqueue.mock.calls[0] as [unknown, { data: object }]
+      )[1];
+      expect(data).not.toHaveProperty('guest');
+      expect(webhooks.dispatch).toHaveBeenCalledWith('d1');
       expect(email.sendNotificationEmail).toHaveBeenCalledWith(
         'owner@acme.com',
         expect.stringContaining('confirmada'),
@@ -280,6 +326,175 @@ describe('PartnerBookingsService', () => {
       await expect(
         service.confirm('b1', 'CB-1', undefined, 'admin'),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('sin cambio de estado no hay webhook', async () => {
+      const { service, prisma, webhooks } = makeService();
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({ id: 'b1' });
+      prisma.partnerBookingRequest.updateMany.mockResolvedValue({ count: 0 });
+      await expect(
+        service.reject('b1', 'sin cupo', 'admin'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(webhooks.enqueue).not.toHaveBeenCalled();
+      expect(webhooks.dispatch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('con el gateway de Cloudbeds', () => {
+    const createData = (prisma: ReturnType<typeof makeService>['prisma']) =>
+      (
+        prisma.partnerBookingRequest.create.mock.calls[0] as [
+          { data: Record<string, unknown> },
+        ]
+      )[0].data;
+
+    it('si la propiedad está en el gateway, la encola para crearla y no avisa al admin', async () => {
+      const { service, prisma, gateway, notifications } = makeService(true);
+      await service.create(client, dto(), {}, {});
+      expect(gateway.resolvePropertyCode).toHaveBeenCalledWith('179484');
+      expect(createData(prisma)).toMatchObject({
+        gatewayState: 'CREATE',
+        gatewayPropertyCode: 'DFC',
+      });
+      expect(notifications.sendToRole).not.toHaveBeenCalled();
+    });
+
+    it('si la propiedad no está en el gateway, sigue el flujo manual', async () => {
+      const { service, prisma, gateway, notifications } = makeService(true);
+      gateway.resolvePropertyCode.mockResolvedValue(null);
+      await service.create(client, dto(), {}, {});
+      expect(createData(prisma)).not.toHaveProperty('gatewayState');
+      expect(notifications.sendToRole).toHaveBeenCalled();
+    });
+
+    it('con el precio en duda no la manda al gateway', async () => {
+      const { service, prisma, gateway } = makeService(true);
+      await service.create(
+        client,
+        dto({
+          pricing: { currency: 'ARS', finalPrice: 1, partnerCommission: 0 },
+        }),
+        {},
+        {},
+      );
+      expect(gateway.resolvePropertyCode).not.toHaveBeenCalled();
+      expect(createData(prisma)).not.toHaveProperty('gatewayState');
+    });
+
+    it('si el gateway no responde, la encola igual sin código de propiedad', async () => {
+      const { service, prisma, gateway } = makeService(true);
+      gateway.resolvePropertyCode.mockRejectedValue(new Error('down'));
+      await service.create(client, dto(), {}, {});
+      expect(createData(prisma)).toMatchObject({
+        gatewayState: 'CREATE',
+        gatewayPropertyCode: null,
+      });
+    });
+
+    it('cancelar una pendiente que todavía no se envió la cancela directo', async () => {
+      const { service, prisma, notifications } = makeService(true);
+      prisma.partnerBookingRequest.findFirst.mockResolvedValue(
+        row({ gatewayState: 'CREATE' }),
+      );
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({ id: 'b1' });
+      prisma.partnerBookingRequest.findUniqueOrThrow.mockResolvedValue(
+        row({ status: 'CANCELLED', gatewayState: 'DONE' }),
+      );
+      await service.requestCancellation('c1', 'b1', 'cambio de planes');
+      expect(prisma.partnerBookingRequest.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            status: 'PENDING',
+            gatewayState: 'CREATE',
+            gatewaySubmittedAt: null,
+          }) as unknown,
+        }),
+      );
+      expect(notifications.sendToRole).not.toHaveBeenCalled();
+    });
+
+    it('cancelar una pendiente que se está creando responde 409', async () => {
+      const { service, prisma } = makeService(true);
+      prisma.partnerBookingRequest.findFirst.mockResolvedValue(
+        row({ gatewayState: 'CREATE' }),
+      );
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({ id: 'b1' });
+      prisma.partnerBookingRequest.updateMany.mockResolvedValue({ count: 0 });
+      await expect(
+        service.requestCancellation('c1', 'b1', 'x'),
+      ).rejects.toThrow(/se está creando/);
+    });
+
+    it('cancelar una confirmada por el gateway la encola para cancelarla en Cloudbeds', async () => {
+      const { service, prisma, notifications } = makeService(true);
+      prisma.partnerBookingRequest.findFirst.mockResolvedValue(
+        row({
+          status: 'CONFIRMED',
+          gatewayState: 'DONE',
+          gatewayPropertyCode: 'DFC',
+          gatewayReservationId: '987654321',
+        }),
+      );
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({ id: 'b1' });
+      prisma.partnerBookingRequest.findUniqueOrThrow.mockResolvedValue(
+        row({ status: 'CANCELLATION_REQUESTED', gatewayState: 'CANCEL' }),
+      );
+      await service.requestCancellation('c1', 'b1', 'cambio de planes');
+      expect(prisma.partnerBookingRequest.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'CANCELLATION_REQUESTED',
+            gatewayState: 'CANCEL',
+            gatewayAttempts: 0,
+          }) as unknown,
+        }),
+      );
+      expect(notifications.sendToRole).not.toHaveBeenCalled();
+    });
+
+    it('el admin no puede confirmar a mano mientras el gateway la procesa', async () => {
+      const { service, prisma } = makeService(true);
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({
+        id: 'b1',
+        gatewayState: 'CREATE',
+      });
+      await expect(
+        service.confirm('b1', 'CB-1', undefined, 'admin'),
+      ).rejects.toThrow(/gateway/);
+      expect(prisma.partnerBookingRequest.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('el admin puede reenviar al gateway una que falló', async () => {
+      const { service, prisma, audit } = makeService(true);
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({
+        status: 'PENDING',
+        gatewayState: 'FAILED',
+        gatewayPropertyCode: 'DFC',
+        gatewayReservationId: null,
+      });
+      await service.retryGateway('b1', 'admin');
+      expect(prisma.partnerBookingRequest.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            gatewayState: 'CREATE',
+            gatewayAttempts: 0,
+          }) as unknown,
+        }),
+      );
+      expect(audit.log).toHaveBeenCalled();
+    });
+
+    it('no reenvía al gateway la cancelación de una creada a mano', async () => {
+      const { service, prisma } = makeService(true);
+      prisma.partnerBookingRequest.findUnique.mockResolvedValue({
+        status: 'CANCELLATION_REQUESTED',
+        gatewayState: null,
+        gatewayPropertyCode: null,
+        gatewayReservationId: null,
+      });
+      await expect(service.retryGateway('b1', 'admin')).rejects.toThrow(
+        /a mano/,
+      );
     });
   });
 });
