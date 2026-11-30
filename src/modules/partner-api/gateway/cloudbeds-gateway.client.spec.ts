@@ -82,7 +82,7 @@ describe('CloudbedsGatewayClient', () => {
     });
   });
 
-  it('crea con idempotency-key y sin mandar correo al huésped', async () => {
+  it('crea con idempotency-key y Cloudbeds le manda la confirmación al huésped', async () => {
     fetchMock.mockResolvedValue(
       json(201, { reservationId: '1', reservationNumber: '2' }),
     );
@@ -105,7 +105,7 @@ describe('CloudbedsGatewayClient', () => {
       'b1',
     );
     expect(JSON.parse(init.body as string)).toMatchObject({
-      sendConfirmationEmail: false,
+      sendConfirmationEmail: true,
     });
   });
 

@@ -198,7 +198,7 @@ export class CloudbedsGatewayClient {
     );
   }
 
-  /** Crea la reserva. Reintentar siempre con la misma `idempotencyKey`. */
+  /** Crea la reserva; Cloudbeds le manda la confirmación al huésped. Reintentar siempre con la misma `idempotencyKey`. */
   createReservation(
     code: string,
     idempotencyKey: string,
@@ -207,17 +207,17 @@ export class CloudbedsGatewayClient {
     return this.request<GatewayReservation>(
       'POST',
       `${this.propertyPath(code)}/reservations`,
-      { ...input, sendConfirmationEmail: false },
+      { ...input, sendConfirmationEmail: true },
       { 'idempotency-key': idempotencyKey },
     );
   }
 
-  /** Cancela la reserva. Es seguro reintentar (`alreadyCancelled: true`). */
+  /** Cancela la reserva; Cloudbeds le avisa al huésped. Es seguro reintentar (`alreadyCancelled: true`). */
   cancelReservation(code: string, reservationId: string) {
     return this.request<GatewayCancellation>(
       'POST',
       `${this.propertyPath(code)}/reservations/${encodeURIComponent(reservationId)}/cancel`,
-      { sendEmail: false },
+      { sendEmail: true },
     );
   }
 
