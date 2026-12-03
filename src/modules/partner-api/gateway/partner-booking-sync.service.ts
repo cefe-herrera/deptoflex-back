@@ -171,16 +171,30 @@ export class PartnerBookingSyncService {
       adults: b.adults,
       kids: b.children,
       source: this.gateway.source,
+      // El plan que eligió el partner (No Reembolsable, con desayuno…)
+      rateId: b.rateId ?? undefined,
     };
 
-    // Antes del primer envío: no crear con un precio distinto al que cobró el
-    // partner. Si el admin ya revisó el precio (priceMismatch) y reintenta, sigue.
-    if (!b.gatewaySubmittedAt && !b.priceMismatch) {
+    // Antes del primer envío: no crear con otro plan ni con un precio distinto al
+    // que cobró el partner. Si el admin ya revisó el precio (priceMismatch) y
+    // reintenta, el precio no frena, pero el plan sí.
+    let flagged = b.priceMismatch;
+    if (!b.gatewaySubmittedAt) {
       const quote = await this.gateway.quote(code, input);
-      if (
+      if (input.rateId && quote.rateId !== input.rateId) {
+        throw new ManualReviewError(
+          `El gateway no cotizó el plan de tarifa pedido (${input.rateId}). Puede ser una versión del gateway que no admite planes.`,
+        );
+      }
+      const differs =
         quote.total != null &&
-        Math.abs(quote.total - Number(b.finalPrice)) > PRICE_TOLERANCE
-      ) {
+        Math.abs(quote.total - Number(b.finalPrice)) > PRICE_TOLERANCE;
+      if (flagged && quote.total != null && !differs) {
+        // El precio ya coincide (p. ej. ahora se cotizó el plan correcto)
+        flagged = false;
+        await this.update(b.id, { priceMismatch: false });
+      }
+      if (!flagged && differs) {
         await this.update(b.id, { priceMismatch: true });
         throw new ManualReviewError(
           `Cloudbeds cotiza ${quote.currency} ${quote.total} y el partner informó ${b.currency} ${Number(b.finalPrice)}. Revisá el precio y reintentá o creala a mano.`,
@@ -205,7 +219,7 @@ export class PartnerBookingSyncService {
 
     const total = res.quote?.total ?? null;
     const priceMismatch =
-      b.priceMismatch ||
+      flagged ||
       (total != null &&
         Math.abs(total - Number(b.finalPrice)) > PRICE_TOLERANCE);
     const updated = await this.bookings.transition(

@@ -159,6 +159,49 @@ describe('PartnerBookingSyncService', () => {
     expect(bookings.notifyGatewayFailure).toHaveBeenCalledWith('b1');
   });
 
+  it('cotiza y crea con el plan de tarifa que eligió el partner', async () => {
+    const { service, gateway } = setup(booking({ rateId: '3280332' }));
+    gateway.quote.mockResolvedValue({
+      roomType: 'Monoambientes',
+      rateId: '3280332',
+      total: 121000,
+      currency: 'ARS',
+    });
+    await service.process('b1');
+    const withPlan = expect.objectContaining({ rateId: '3280332' }) as unknown;
+    expect(gateway.quote).toHaveBeenCalledWith('DFC', withPlan);
+    expect(gateway.createReservation).toHaveBeenCalledWith(
+      'DFC',
+      'b1',
+      withPlan,
+    );
+  });
+
+  it('al reintentar, si el precio ya coincide, quita la marca de revisar precio', async () => {
+    const { service, bookings, updates } = setup(
+      booking({ priceMismatch: true }),
+    );
+    await service.process('b1');
+    expect(updates()).toContainEqual({ priceMismatch: false });
+    expect(bookings.transition).toHaveBeenCalledWith(
+      'b1',
+      'PENDING',
+      expect.objectContaining({ status: 'CONFIRMED', priceMismatch: false }),
+      expect.any(String),
+    );
+  });
+
+  it('si el gateway ignora el plan no la crea, ni al reintentar con el precio revisado', async () => {
+    const { service, gateway, updates } = setup(
+      booking({ rateId: '3280332', priceMismatch: true }),
+    );
+    await service.process('b1');
+    expect(gateway.createReservation).not.toHaveBeenCalled();
+    expect(updates()).toContainEqual(
+      expect.objectContaining({ gatewayState: 'FAILED' }),
+    );
+  });
+
   it('en un reintento después de enviar no vuelve a cotizar: concilia con la misma clave', async () => {
     const { service, gateway } = setup(
       booking({ gatewaySubmittedAt: new Date(), gatewayAttempts: 2 }),

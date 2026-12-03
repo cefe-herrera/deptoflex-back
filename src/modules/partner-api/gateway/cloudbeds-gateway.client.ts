@@ -32,6 +32,8 @@ export interface GatewayCatalog {
 
 export interface GatewayQuote {
   roomType: string;
+  /** Plan cotizado: el gateway lo devuelve solo si se pidió uno. */
+  rateId?: string;
   total: number | null;
   currency: string;
 }
@@ -66,6 +68,8 @@ export interface GatewayBookingInput {
   adults: number;
   kids: number;
   source?: string;
+  /** rate_id del plan de tarifa; sin él, el gateway usa la tarifa estándar. */
+  rateId?: string;
 }
 
 /**
@@ -192,6 +196,7 @@ export class CloudbedsGatewayClient {
       kids: String(input.kids),
     });
     if (input.source) qs.set('source', input.source);
+    if (input.rateId) qs.set('rateId', input.rateId);
     return this.request<GatewayQuote>(
       'GET',
       `${this.propertyPath(code)}/quote?${qs.toString()}`,
