@@ -1505,6 +1505,8 @@ model ApiClient {
   status       ApiClientStatus @default(ACTIVE)
   /// Requests por minuto para todo el cliente (sumando sus keys). NULL = sin límite.
   rpmLimit     Int?            @map("rpm_limit")
+  /// Fuente con la que sus reservas se crean en Cloudbeds (ej. "DEPPTO"). NULL = la predeterminada del gateway.
+  cloudbedsSource String?      @map("cloudbeds_source") @db.VarChar(100)
   createdById  String?         @map("created_by_id") @db.Uuid
   createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz
   updatedAt    DateTime        @updatedAt @map("updated_at") @db.Timestamptz

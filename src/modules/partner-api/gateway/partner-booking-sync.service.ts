@@ -170,7 +170,7 @@ export class PartnerBookingSyncService {
       roomType: room.name,
       adults: b.adults,
       kids: b.children,
-      source: this.gateway.source,
+      source: await this.sourceFor(b.clientId),
       // El plan que eligió el partner (No Reembolsable, con desayuno…)
       rateId: b.rateId ?? undefined,
     };
@@ -278,6 +278,18 @@ export class PartnerBookingSyncService {
         alreadyCancelled: res.alreadyCancelled,
       },
     );
+  }
+
+  /**
+   * Fuente con la que la reserva figura en Cloudbeds: la de la organización
+   * y, si no tiene, la general del gateway (o la predeterminada de la propiedad).
+   */
+  private async sourceFor(clientId: string) {
+    const client = await this.prisma.apiClient.findUnique({
+      where: { id: clientId },
+      select: { cloudbedsSource: true },
+    });
+    return client?.cloudbedsSource?.trim() || this.gateway.source;
   }
 
   private async resolveProperty(b: PartnerBookingRequest) {

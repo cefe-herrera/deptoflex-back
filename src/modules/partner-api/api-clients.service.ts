@@ -148,6 +148,7 @@ export class ApiClientsService {
         contactEmail: dto.contactEmail?.trim().toLowerCase(),
         description: dto.description,
         rpmLimit: dto.rpmLimit,
+        cloudbedsSource: dto.cloudbedsSource,
         status: dto.status,
       },
     });

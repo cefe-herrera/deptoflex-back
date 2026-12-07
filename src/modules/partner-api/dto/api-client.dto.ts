@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsDateString,
   IsEmail,
@@ -74,6 +74,21 @@ export class UpdateApiClientDto {
   @Min(1)
   @Max(6000)
   rpmLimit?: number | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'DEPPTO',
+    description:
+      'Fuente con la que sus reservas se crean en Cloudbeds. Tiene que existir con ese nombre en cada propiedad. `null` usa la predeterminada.',
+  })
+  @ValidateIf((_o, v) => v !== null && v !== undefined)
+  @IsString()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @Length(1, 100)
+  cloudbedsSource?: string | null;
 
   @ApiPropertyOptional({ enum: ApiClientStatus })
   @IsOptional()

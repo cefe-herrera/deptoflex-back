@@ -201,6 +201,8 @@ Migraciones: `20261109120000_partner_api`, `20261109140000_partner_api_optional_
 | `RESEND_API_KEY`, `EMAIL_FROM` | Envío de invitaciones y avisos |
 | `CLOUDBEDS_GATEWAY_URL` | URL base del gateway (ej. `https://gateway.cefeherrera.dev`). Vacía = reservas solo a mano |
 | `CLOUDBEDS_GATEWAY_API_KEY` | Clave `cbgw_…` con alcance `write` (y limitada a las propiedades de Weflex, si se quiere) |
-| `CLOUDBEDS_GATEWAY_SOURCE` | Fuente de la reserva en Cloudbeds (opcional; vacía = la predeterminada de cada propiedad) |
+| `CLOUDBEDS_GATEWAY_SOURCE` | Fuente de la reserva en Cloudbeds para las organizaciones sin fuente propia (opcional; vacía = la predeterminada de cada propiedad) |
+
+**Fuente por organización:** cada organización puede tener su propia fuente (`api_clients.cloudbeds_source`, editable por el admin en el detalle de la organización o con `PATCH /admin/api-clients/:id { "cloudbedsSource": "DEPPTO" }`; `null` la quita). Con ella se cotizan y crean sus reservas, así en Cloudbeds figuran como creadas por ese partner sin afectar a los demás. La fuente tiene que existir con ese nombre exacto en cada propiedad de Cloudbeds y tener asignados los mismos impuestos que la predeterminada: si no, Cloudbeds cotiza otro total y la solicitud queda en revisión manual por diferencia de precio.
 | `CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY` | País del huésped si el partner no manda `nationality` (default `Argentina`) |
 | `NEXT_PUBLIC_PARTNER_API_URL` (front) | URL que muestra la documentación al partner (default `https://deptoflex-back.vercel.app/api/v1`) |

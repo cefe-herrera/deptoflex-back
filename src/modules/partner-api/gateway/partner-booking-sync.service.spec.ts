@@ -39,8 +39,15 @@ const reservation = {
   quote: { roomType: 'Monoambientes', total: 121000, currency: 'ARS' },
 };
 
-function setup(row = booking(), claimed = 1) {
+function setup(
+  row = booking(),
+  claimed = 1,
+  cloudbedsSource: string | null = null,
+) {
   const prisma = {
+    apiClient: {
+      findUnique: jest.fn().mockResolvedValue({ cloudbedsSource }),
+    },
     partnerBookingRequest: {
       updateMany: jest.fn().mockResolvedValue({ count: claimed }),
       findUniqueOrThrow: jest.fn().mockResolvedValue(row),
@@ -96,6 +103,31 @@ function setup(row = booking(), claimed = 1) {
 }
 
 describe('PartnerBookingSyncService', () => {
+  it('cotiza y crea con la fuente de Cloudbeds de la organización', async () => {
+    const { service, gateway, prisma } = setup(booking(), 1, ' DEPPTO ');
+    await service.process('b1');
+
+    expect(prisma.apiClient.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'c1' } }),
+    );
+    const withSource = expect.objectContaining({ source: 'DEPPTO' }) as unknown;
+    expect(gateway.quote).toHaveBeenCalledWith('DFC', withSource);
+    expect(gateway.createReservation).toHaveBeenCalledWith(
+      'DFC',
+      'b1',
+      withSource,
+    );
+  });
+
+  it('sin fuente propia usa la general del gateway', async () => {
+    const { service, gateway } = setup();
+    await service.process('b1');
+    expect(gateway.quote).toHaveBeenCalledWith(
+      'DFC',
+      expect.objectContaining({ source: undefined }),
+    );
+  });
+
   it('crea la reserva con el ID de la solicitud como idempotency-key y la confirma', async () => {
     const { service, gateway, bookings, updates } = setup();
     await service.process('b1');
