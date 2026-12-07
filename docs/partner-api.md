@@ -158,12 +158,13 @@ Con el gateway, la mayoría no requiere nada: llegan avisos informativos ("Reser
 
 ## Webhook de estados
 
-Cada cambio de estado de una solicitud (`CONFIRMED`, `REJECTED`, `CANCELLATION_REQUESTED`, `CANCELLED`) se envía como `POST` a la URL que la organización tenga configurada. El admin la carga en el detalle de la organización (`PUT /admin/api-clients/:id/webhook` con `url` https y `secret` de 32+ caracteres). La creación (`PENDING`) no se avisa porque el partner ya la recibe en la respuesta.
+Cada cambio de estado de una solicitud (`CONFIRMED`, `REJECTED`, `CANCELLATION_REQUESTED`, `CANCELLED`) se envía como `POST` a la URL que la organización tenga configurada. La carga la propia organización (OWNER/ADMIN) desde la pestaña **Webhook** de su panel (`PUT /api-portal/webhook` con `url` https y `secret` de 32+ caracteres); el admin también puede hacerlo como soporte desde el detalle de la organización (`PUT /admin/api-clients/:id/webhook`). El portal expone lo mismo que el admin: `GET|PUT|DELETE /api-portal/webhook`, `GET /api-portal/webhook/deliveries` y `POST /api-portal/webhook/deliveries/:deliveryId/retry`. La creación (`PENDING`) no se avisa porque el partner ya la recibe en la respuesta.
 
 - **Body:** `{ "event": "booking.status_changed", "data": <igual que GET /partner/bookings/{id}, sin guest ni notes>, "timestamp": <updatedAt ISO> }`.
 - **Firma:** `X-Weflex-Timestamp` (segundos Unix) y `X-Weflex-Signature: v1=<hex HMAC-SHA256 de "<timestamp>.<body>">`. Cada intento lleva timestamp y firma nuevos; el body es siempre el mismo.
 - **Outbox:** el evento se guarda en `partner_webhook_deliveries` en la misma transacción que el cambio de estado, se intenta enviar enseguida y un cron (cada minuto) reintenta los pendientes.
 - **Reintentos:** ante un timeout (15 s), un error de red, un 429 o un 5xx, con esperas de 1 min, 5 min, 30 min, 2 h y 6 h (6 intentos en total). Otro 4xx falla enseguida, sin reintento. Si un envío falla definitivamente, se avisa a los admins y se puede reintentar desde el panel (`POST /admin/api-clients/:id/webhook/deliveries/:deliveryId/retry`).
+- **URL pública:** como la URL la carga el partner, al guardarla y antes de cada envío se resuelve el host y se rechaza si apunta a una red privada, loopback o link-local (`webhook-url-guard.ts`), para que no se pueda usar el envío para leer servicios internos.
 - **Secreto:** se guarda cifrado (AES-256-GCM) con `PARTNER_WEBHOOK_KEY` o, si falta, `JWT_SECRET`. Si se cambia esa clave, hay que volver a cargar los secretos.
 
 ## Métricas de uso

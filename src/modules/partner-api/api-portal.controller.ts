@@ -9,6 +9,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -32,10 +33,15 @@ import {
 } from './dto/api-organization.dto';
 import { ListPartnerBookingsQueryDto } from './dto/partner-booking.dto';
 import { PartnerBookingsService } from './partner-bookings.service';
+import {
+  ListWebhookDeliveriesQueryDto,
+  UpsertPartnerWebhookDto,
+} from './webhooks/partner-webhook.dto';
+import { PartnerWebhooksService } from './webhooks/partner-webhooks.service';
 
 /**
  * Panel de la organización cliente de la API (usuarios con membresía).
- * OWNER/ADMIN gestionan keys y usuarios; VIEWER solo ve las métricas.
+ * OWNER/ADMIN gestionan keys, usuarios y el webhook; VIEWER solo ve las métricas.
  */
 @ApiTags('API portal (organización)')
 @ApiBearerAuth('access-token')
@@ -45,6 +51,7 @@ export class ApiPortalController {
     private readonly org: ApiOrganizationService,
     private readonly clients: ApiClientsService,
     private readonly bookings: PartnerBookingsService,
+    private readonly webhooks: PartnerWebhooksService,
   ) {}
 
   @Get('bookings')
@@ -119,6 +126,58 @@ export class ApiPortalController {
   ) {
     const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
     return this.clients.revokeKey(m.client.id, keyId, user.id);
+  }
+
+  // ─── Webhook de cambios de estado (OWNER / ADMIN) ──────────────────────────
+
+  @Get('webhook')
+  @ApiOperation({
+    summary: 'Webhook de cambios de estado de la organización',
+    description: 'Devuelve null si no tiene. El secreto nunca se devuelve.',
+  })
+  async webhook(@CurrentUser() user: CurrentUserPayload) {
+    const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
+    return this.webhooks.getConfig(m.client.id);
+  }
+
+  @Put('webhook')
+  @ApiOperation({
+    summary: 'Configurar el webhook (URL, secreto compartido, activo)',
+  })
+  async upsertWebhook(
+    @CurrentUser() user: CurrentUserPayload,
+    @Body() dto: UpsertPartnerWebhookDto,
+  ) {
+    const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
+    return this.webhooks.upsertConfig(m.client.id, dto, user.id);
+  }
+
+  @Delete('webhook')
+  @ApiOperation({ summary: 'Quitar el webhook' })
+  async removeWebhook(@CurrentUser() user: CurrentUserPayload) {
+    const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
+    return this.webhooks.removeConfig(m.client.id, user.id);
+  }
+
+  @Get('webhook/deliveries')
+  @ApiOperation({ summary: 'Últimos envíos del webhook y su resultado' })
+  async webhookDeliveries(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query() q: ListWebhookDeliveriesQueryDto,
+  ) {
+    const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
+    return this.webhooks.listDeliveries(m.client.id, q.limit);
+  }
+
+  @Post('webhook/deliveries/:deliveryId/retry')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Reintentar un envío fallido ahora' })
+  async retryWebhookDelivery(
+    @CurrentUser() user: CurrentUserPayload,
+    @Param('deliveryId', ParseUUIDPipe) deliveryId: string,
+  ) {
+    const m = await this.org.requireMembership(user.id, MANAGER_ROLES);
+    return this.webhooks.retry(m.client.id, deliveryId);
   }
 
   // ─── Usuarios (OWNER / ADMIN) ──────────────────────────────────────────────

@@ -6,7 +6,12 @@ import {
 } from './partner-webhooks.service';
 import { signWebhook, webhookHeaders } from './webhook-signature';
 
-const JWT_SECRET = 'jwt-secret-de-prueba-0123456789abcdef';
+// Sin DNS real en los tests: toda URL cuenta como pública.
+jest.mock('./webhook-url-guard', () => ({
+  checkWebhookUrl: jest.fn().mockResolvedValue({ ok: true }),
+}));
+
+const JWT_SECRET ='jwt-secret-de-prueba-0123456789abcdef';
 const SECRET = 'secreto-compartido-de-prueba-0123456789';
 const URL = 'https://partner.example.com/api/weflex-webhook';
 const PAYLOAD =

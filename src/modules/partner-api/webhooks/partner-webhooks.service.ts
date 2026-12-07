@@ -13,6 +13,7 @@ import { NotificationsService } from '../../notifications/notifications.service'
 import { AuditService } from '../../../common/services/audit.service';
 import { TokenCipher } from '../../assistant-chat/token-cipher';
 import { webhookHeaders } from './webhook-signature';
+import { checkWebhookUrl } from './webhook-url-guard';
 import type { UpsertPartnerWebhookDto } from './partner-webhook.dto';
 
 export const BOOKING_STATUS_CHANGED = 'booking.status_changed';
@@ -108,6 +109,8 @@ export class PartnerWebhooksService {
         'El secreto es obligatorio al configurar el webhook',
       );
     }
+    const check = await checkWebhookUrl(dto.url);
+    if (!check.ok) throw new BadRequestException(check.reason);
     const secretEnc = dto.secret ? this.cipher.encrypt(dto.secret) : undefined;
     const webhook = await this.prisma.apiClientWebhook.upsert({
       where: { clientId },
@@ -346,6 +349,12 @@ export class PartnerWebhooksService {
     secret: string,
     body: string,
   ): Promise<AttemptResult> {
+    // Se vuelve a verificar en cada envío: el DNS pudo cambiar desde que se guardó.
+    const check = await checkWebhookUrl(url);
+    if (!check.ok) {
+      return { kind: check.transient ? 'retry' : 'fail', error: check.reason };
+    }
+
     let res: Response;
     try {
       res = await fetch(url, {
