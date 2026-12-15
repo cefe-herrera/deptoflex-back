@@ -4,6 +4,9 @@ import { AuthModule } from '../auth/auth.module';
 import { EmailModule } from '../email/email.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PartnerApiController } from './partner-api.controller';
+import { PartnerFlexController } from './partner-flex.controller';
+import { PartnerFlexService } from './partner-flex.service';
+import { PropertyFlexModule } from '../property-flex/property-flex.module';
 import { AdminApiClientsController } from './admin-api-clients.controller';
 import { ApiPortalController } from './api-portal.controller';
 import { ApiInvitationsController } from './api-invitations.controller';
@@ -24,12 +27,20 @@ import { PartnerBookingSyncService } from './gateway/partner-booking-sync.servic
 
 /**
  * Partner API: acceso de terceros por API key a la disponibilidad de
- * propiedades temporales (Cloudbeds), con rate limit y métricas de uso.
+ * propiedades temporales (Cloudbeds) y flex (mensualizadas), con rate limit
+ * y métricas de uso.
  */
 @Module({
-  imports: [CloudbedsModule, AuthModule, EmailModule, NotificationsModule],
+  imports: [
+    CloudbedsModule,
+    AuthModule,
+    EmailModule,
+    NotificationsModule,
+    PropertyFlexModule,
+  ],
   controllers: [
     PartnerApiController,
+    PartnerFlexController,
     AdminApiClientsController,
     ApiPortalController,
     ApiInvitationsController,
@@ -38,6 +49,7 @@ import { PartnerBookingSyncService } from './gateway/partner-booking-sync.servic
   ],
   providers: [
     PartnerApiService,
+    PartnerFlexService,
     ApiClientsService,
     ApiOrganizationService,
     PartnerBookingsService,

@@ -2,7 +2,7 @@
 
 ## Resumen
 
-Organizaciones externas (agencias, OTAs, etc.) consultan la disponibilidad de las **propiedades temporales** (`Property` con Cloudbeds) y **solicitan reservas y cancelaciones** usando una API key. Las propiedades flex no entran.
+Organizaciones externas (agencias, OTAs, etc.) consultan la disponibilidad de las **propiedades temporales** (`Property` con Cloudbeds) y **solicitan reservas y cancelaciones** usando una API key. De las **propiedades flex** (alquiler mensualizado) solo pueden consultar catálogo, disponibilidad y cotización: todavía no se reservan por API (ver [Flex](#flex-mensualizado)).
 
 Weflex hace de intermediario con el **gateway de Cloudbeds**: cuando el partner pide una reserva o una cancelación, Weflex la crea o cancela en Cloudbeds a través del gateway y le devuelve el resultado. Si la propiedad no está en el gateway, el precio no coincide o el gateway falla, la solicitud queda para que un admin la cargue a mano en Cloudbeds y registre el resultado en el panel (el flujo anterior).
 
@@ -10,6 +10,8 @@ No hay facturación por uso ni límites de consumo en esta etapa. Sí se registr
 
 - Código: `src/modules/partner-api/`
 - Documentación para el partner: pestaña **Documentación** del panel (`deptFlex-front/src/components/api/ApiDocs.tsx`). Si cambia el contrato, actualizar ambos.
+  - La misma vista está en el admin (`/admin/api-docs`), y un admin sin organización la ve también en `/dashboard/api`.
+  - Botones «Copiar en Markdown» / «Descargar .md» (para agentes de IA): el Markdown se genera desde la página renderizada (`docsToMarkdown.ts`, marcadores `data-md`), así que no hay un `.md` aparte que mantener. Si se agrega un tipo de bloque nuevo, marcarlo con `data-md`.
 
 ---
 
@@ -63,6 +65,10 @@ Quitar a un miembro borra su membresía y el rol `API_CLIENT`, y cierra sus sesi
 | GET | `/partner/bookings` | Listar solicitudes (`status`, `externalReference`, `limit`) |
 | GET | `/partner/bookings/:id` | Estado de una solicitud |
 | POST | `/partner/bookings/:id/cancel` | Solicitar cancelación (`{ reason }`) |
+| GET | `/partner/flex/properties` | Propiedades flex `ACTIVE` con planes cotizados y `availableFrom` (`city` opcional) |
+| GET | `/partner/flex/properties/:id` | Detalle de una propiedad flex |
+| GET | `/partner/flex/properties/:id/availability` | Calendario: ocupados, tramos libres y próxima fecha por plan (`from`, `to`; máx. 24 meses) |
+| GET | `/partner/flex/availability` | Búsqueda por `startDate` + `months` (`city`, `propertyId`, `onlyAvailable`) |
 
 ### Portal de la organización (JWT + membresía)
 
@@ -90,6 +96,17 @@ Quitar a un miembro borra su membresía y el rol `API_CLIENT`, y cierra sus sesi
 | POST | `/admin/api-bookings/:id/gateway-retry` | Crear (o cancelar) en Cloudbeds por el gateway |
 
 ---
+
+## Flex (mensualizado)
+
+Solo lectura. Código: `partner-flex.controller.ts` / `partner-flex.service.ts`; reutiliza `FlexPricingService` (resolución de plan) y `flex-availability.util.ts`.
+
+- Publicadas = `PropertyFlex` con `status = ACTIVE` y sin `deletedAt`. No se expone dirección exacta, `commissionRate`, `companyId` ni datos de las reservas (solo los períodos).
+- Ocupan el período todas las `FlexBooking` no canceladas (incluye `PENDING`), igual que el sitio. Fechas de fin exclusivas.
+- Plan para N meses: el activo de mayor `minMonths` que cubre N (`FlexPricingService.resolvePlan`). Sin planes, la tarifa base de la propiedad actúa como plan único (`id = null`), respetando `minMonths`/`maxMonths` y con depósito = `depositAmount` o un tercio del alquiler.
+- La salida es `startDate + months` con `addMonthsISO` (mismo cálculo que el resto de flex: 31/01 + 1 mes = 03/03).
+- `availableFrom` / `nextAvailableFrom` buscan hasta 18 meses adelante; `null` si no entra.
+- Métricas: se registran como cualquier request (endpoint, status, duración), pero sin `propertyId`/`checkin`/`checkout`, para no mezclar las estadísticas de noches y lead time de temporales.
 
 ## Reservas
 
