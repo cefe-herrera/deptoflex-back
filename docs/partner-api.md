@@ -59,7 +59,7 @@ Quitar a un miembro borra su membresía y el rol `API_CLIENT`, y cierra sus sesi
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| GET | `/partner/properties` | Propiedades `ACTIVE` con Cloudbeds configurado |
+| GET | `/partner/properties` | Propiedades activas del gateway de Cloudbeds (ver [Listado de propiedades](#listado-de-propiedades)) |
 | GET | `/partner/availability` | Disponibilidad y tarifas (usa `CloudbedsService.searchAvailability`, con caché 5–15 min) |
 | POST | `/partner/bookings` | Solicitar reserva |
 | GET | `/partner/bookings` | Listar solicitudes (`status`, `externalReference`, `limit`) |
@@ -96,6 +96,22 @@ Quitar a un miembro borra su membresía y el rol `API_CLIENT`, y cierra sus sesi
 | POST | `/admin/api-bookings/:id/gateway-retry` | Crear (o cancelar) en Cloudbeds por el gateway |
 
 ---
+
+## Listado de propiedades
+
+De dónde sale cada cosa en la Partner API:
+
+| Operación | Origen |
+|---|---|
+| Listar propiedades | Gateway |
+| Disponibilidad y precios | Motor de reservas de Cloudbeds (más robusto; es la consulta frecuente) |
+| Crear y cancelar | Gateway (usa un navegador por detrás; son operaciones menos frecuentes) |
+
+- `GET /partner/properties` devuelve las propiedades **activas del gateway**, sin importar su estado en Weflex. El sitio de Weflex sigue mostrando solo las `ACTIVE`: son listados independientes.
+- El `id` y la ficha (fotos, ubicación, descripción) salen de `Property`, cruzada por `cloudbedsWidgetPropertyId`. Si el gateway trae una que Weflex no tiene, se da de alta sola como `HIDDEN` y `type = OTHER`: aparece en el admin (donde se le puede cargar la ficha), pero no en el sitio.
+- Si una propiedad sale del gateway o se desactiva, deja de listarse, y su disponibilidad y las reservas nuevas responden 404. Los cambios se ven en hasta 5 min (caché).
+- Una propiedad eliminada en Weflex (`deletedAt`) no se ofrece aunque siga en el gateway.
+- Si el gateway no responde se usa el último listado conocido. Si no hay ninguno (recién iniciado) o no está configurado, las `ACTIVE` de Weflex con Cloudbeds.
 
 ## Flex (mensualizado)
 
@@ -137,7 +153,7 @@ Ejemplo: reserva de 100 con 15% → el partner cobra 15, Weflex cobra 85.
 
 Weflex es intermediario: el partner le habla a Weflex y Weflex le pega al gateway de Cloudbeds (`/v1`, header `x-api-key`). Por ahora **solo lo usa la Partner API**; el resto de la plataforma sigue igual.
 
-- `CloudbedsGatewayClient`: cliente HTTP (timeout 150 s, como recomienda el gateway). La propiedad de Weflex se cruza **sola** con la del gateway: `cloudbedsWidgetPropertyId` es el mismo número que el gateway muestra en `cloudbedsUrl` (`…/connect/179484`). La lista de propiedades se cachea 5 min y el catálogo 10 min. La categoría se busca por nombre (`roomName`) ignorando mayúsculas y acentos.
+- `CloudbedsGatewayClient`: cliente HTTP (timeout 150 s, como recomienda el gateway). La propiedad de Weflex se cruza **sola** con la del gateway: `cloudbedsWidgetPropertyId` es el `cloudbedsId` que devuelve `GET /v1/properties` del gateway (si no viene, se usa el número de `cloudbedsUrl`, `…/connect/179484`). Si la clave del gateway está limitada a ciertas propiedades, las demás no se ofrecen a los partners. La lista de propiedades se cachea 5 min y el catálogo 10 min. La categoría se busca por nombre (`roomName`) ignorando mayúsculas y acentos.
 - `PartnerBookingSyncService`: procesa las solicitudes con `gatewayState` `CREATE` o `CANCEL`. El request del partner espera hasta 25 s el resultado (`settle`); si tarda más, sigue en segundo plano y un cron (cada minuto) reintenta las pendientes. Cada intento reserva la fila 4 min (`gatewayNextAttemptAt`) para que no se procese dos veces.
 - **Crear:** cotiza en el gateway con el plan de tarifa del partner (`rateId`; requiere una versión del gateway que lo admita, si no pasa al admin) y, si el total difiere de `finalPrice` en más de 1, no la crea (marca `priceMismatch` y pasa al admin). Si coincide, `POST /reservations` con `idempotency-key` = ID de la solicitud; Cloudbeds le manda al huésped el correo de confirmación (`sendConfirmationEmail: true`). País del huésped: `guest.nationality` o `CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY`. Al confirmar guarda `cloudbedsReservationId` = `reservationNumber` (el que ve el huésped, que es el `confirmationCode` del partner) y `gatewayReservationId` = ID interno (para cancelar). Las notas y el documento del huésped no se mandan a Cloudbeds.
 - **Cancelar:** `POST /reservations/{gatewayReservationId}/cancel`; Cloudbeds le manda al huésped el correo de cancelación (`sendEmail: true`). Solo para reservas que creó el gateway; las creadas a mano se siguen cancelando a mano.

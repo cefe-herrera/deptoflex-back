@@ -1,10 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CloudbedsService } from '../cloudbeds/cloudbeds.service';
 import type { ExternalRequestLogContext } from '../cloudbeds/external-request.types';
 import type { PartnerAvailabilityQueryDto } from './dto/partner-availability-query.dto';
+import { CloudbedsGatewayClient } from './gateway/cloudbeds-gateway.client';
 import type { ApiUsageMeta } from './partner-api.types';
 
+/** Solo si no hay listado del gateway (sin configurar, o caído y sin uno previo). */
 const PUBLISHED_PROPERTY = {
   status: 'ACTIVE',
   deletedAt: null,
@@ -18,14 +21,24 @@ const PUBLISHED_PROPERTY = {
  */
 @Injectable()
 export class PartnerApiService {
+  private readonly logger = new Logger(PartnerApiService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly cloudbeds: CloudbedsService,
+    private readonly gateway: CloudbedsGatewayClient,
   ) {}
 
+  /**
+   * Las propiedades de los partners son las activas del gateway de Cloudbeds,
+   * estén o no publicadas en Weflex: se suman y salen solas. De Weflex salen
+   * el `id` y la ficha (fotos, ubicación, descripción).
+   */
   async listProperties() {
+    const fromGateway = await this.gatewayProperties();
+    if (fromGateway) await this.registerMissing(fromGateway);
     const properties = await this.prisma.property.findMany({
-      where: PUBLISHED_PROPERTY,
+      where: this.partnerWhere(fromGateway),
       orderBy: { name: 'asc' },
       select: {
         id: true,
@@ -73,6 +86,64 @@ export class PartnerApiService {
     }));
   }
 
+  /** null si no hay listado del gateway. */
+  private async gatewayProperties() {
+    if (!this.gateway.enabled) return null;
+    try {
+      return await this.gateway.activeProperties();
+    } catch (err) {
+      this.logger.warn(
+        `Sin listado del gateway; se usan las propiedades publicadas en Weflex: ${err}`,
+      );
+      return null;
+    }
+  }
+
+  private partnerWhere(
+    fromGateway: { cloudbedsId: string }[] | null,
+  ): Prisma.PropertyWhereInput {
+    return fromGateway
+      ? {
+          deletedAt: null,
+          cloudbedsWidgetPropertyId: {
+            in: fromGateway.map((p) => p.cloudbedsId),
+          },
+        }
+      : PUBLISHED_PROPERTY;
+  }
+
+  /**
+   * Da de alta las propiedades del gateway que Weflex no tiene. Quedan
+   * `HIDDEN`: no se ven en el sitio, pero tienen un `id` estable para
+   * consultar disponibilidad y reservar.
+   */
+  private async registerMissing(
+    fromGateway: { cloudbedsId: string; name: string; currency: string }[],
+  ) {
+    const known = await this.prisma.property.findMany({
+      where: {
+        cloudbedsWidgetPropertyId: { in: fromGateway.map((p) => p.cloudbedsId) },
+      },
+      select: { cloudbedsWidgetPropertyId: true },
+    });
+    const ids = new Set(known.map((p) => p.cloudbedsWidgetPropertyId));
+    const missing = fromGateway.filter((p) => !ids.has(p.cloudbedsId));
+    if (missing.length === 0) return;
+    await this.prisma.property.createMany({
+      data: missing.map((p) => ({
+        name: p.name,
+        type: 'OTHER' as const,
+        status: 'HIDDEN' as const,
+        cloudbedsWidgetPropertyId: p.cloudbedsId,
+        defaultCurrency: p.currency,
+      })),
+      skipDuplicates: true, // otro request puede haberlas creado recién
+    });
+    this.logger.log(
+      `Propiedades del gateway dadas de alta (ocultas): ${missing.map((p) => p.name).join(', ')}`,
+    );
+  }
+
   async availability(
     dto: PartnerAvailabilityQueryDto,
     logContext: ExternalRequestLogContext,
@@ -83,7 +154,10 @@ export class PartnerApiService {
     usage.checkout = dto.checkout;
 
     const property = await this.prisma.property.findFirst({
-      where: { id: dto.propertyId, ...PUBLISHED_PROPERTY },
+      where: {
+        id: dto.propertyId,
+        ...this.partnerWhere(await this.gatewayProperties()),
+      },
       select: { id: true, cloudbedsWidgetPropertyId: true },
     });
     if (!property?.cloudbedsWidgetPropertyId) {

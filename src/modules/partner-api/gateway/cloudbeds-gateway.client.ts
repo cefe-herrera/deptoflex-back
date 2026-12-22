@@ -7,6 +7,10 @@ import { ConfigService } from '@nestjs/config';
  */
 const REQUEST_TIMEOUT_MS = 150_000;
 const PROPERTIES_TTL_MS = 5 * 60_000;
+/** El listado no usa el navegador del gateway: si tarda más, se lo da por caído. */
+const PROPERTIES_TIMEOUT_MS = 10_000;
+/** Después de una falla, cuánto seguir con el último listado antes de volver a pedirlo. */
+const PROPERTIES_RETRY_MS = 30_000;
 const CATALOG_TTL_MS = 10 * 60_000;
 
 export interface GatewayProperty {
@@ -16,7 +20,9 @@ export interface GatewayProperty {
   writesEnabled: boolean;
   isDefault: boolean;
   active: boolean;
-  cloudbedsUrl: string | null;
+  /** ID de la propiedad en Cloudbeds. Las versiones viejas del gateway no lo mandan. */
+  cloudbedsId?: string;
+  cloudbedsUrl?: string | null;
 }
 
 export interface GatewayCatalog {
@@ -121,6 +127,9 @@ export function isPartnerError(err: GatewayError) {
 const normalize = (s: string) =>
   s.normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
 
+const cloudbedsIdOf = (p: GatewayProperty) =>
+  p.cloudbedsId ?? p.cloudbedsUrl?.match(/\/connect\/(\d+)/)?.[1];
+
 /**
  * Cliente HTTP del gateway de Cloudbeds (`/v1`). Weflex lo usa como
  * intermediario de la Partner API para crear y cancelar reservas.
@@ -163,17 +172,31 @@ export class CloudbedsGatewayClient {
   /**
    * Código de la propiedad del gateway que corresponde a una propiedad de
    * Weflex. Se cruza por el ID de Cloudbeds: el `cloudbedsWidgetPropertyId`
-   * de Weflex es el mismo número que el gateway muestra en `cloudbedsUrl`
-   * (`…/connect/179484`). null si no está, está inactiva o es de solo lectura.
+   * de Weflex es el `cloudbedsId` del gateway (o, si no viene, el número de
+   * `cloudbedsUrl`: `…/connect/179484`). null si no está, está inactiva o es de solo lectura.
    */
   async resolvePropertyCode(
     cloudbedsPropertyId: string,
   ): Promise<string | null> {
     const id = cloudbedsPropertyId.trim();
     const match = (await this.listProperties()).find(
-      (p) => p.active && p.cloudbedsUrl?.match(/\/connect\/(\d+)/)?.[1] === id,
+      (p) => p.active && cloudbedsIdOf(p) === id,
     );
     return match?.writesEnabled ? match.code : null;
+  }
+
+  /**
+   * Propiedades activas del gateway, con su ID de Cloudbeds: son las que se
+   * ofrecen a los partners. Si el gateway no responde devuelve el último
+   * listado conocido; si no hay ninguno, lanza el error.
+   */
+  async activeProperties() {
+    return (await this.listProperties()).flatMap((p) => {
+      const cloudbedsId = cloudbedsIdOf(p);
+      return p.active && cloudbedsId
+        ? [{ cloudbedsId, name: p.name, currency: p.currency }]
+        : [];
+    });
   }
 
   /** Nombre exacto de la categoría en el gateway (ignora mayúsculas y acentos). */
@@ -235,11 +258,30 @@ export class CloudbedsGatewayClient {
     ) {
       return this.properties.value;
     }
-    const res = await this.request<{ properties: GatewayProperty[] }>(
-      'GET',
-      '/v1/properties',
-    );
-    this.properties = { at: Date.now(), value: res.properties ?? [] };
+    try {
+      const res = await this.request<{ properties: GatewayProperty[] }>(
+        'GET',
+        '/v1/properties',
+        undefined,
+        {},
+        PROPERTIES_TIMEOUT_MS,
+      );
+      // Sin `properties` no es el listado (un proxy, p. ej.): no darlas todas de baja.
+      if (!Array.isArray(res?.properties)) {
+        throw new GatewayError(
+          502,
+          'INVALID_RESPONSE',
+          'El gateway no devolvió el listado de propiedades',
+        );
+      }
+      this.properties = { at: Date.now(), value: res.properties };
+    } catch (err) {
+      if (!this.properties) throw err;
+      this.logger.warn(
+        `No se pudo actualizar el listado de propiedades; se usa el último conocido: ${err}`,
+      );
+      this.properties.at = Date.now() - PROPERTIES_TTL_MS + PROPERTIES_RETRY_MS;
+    }
     return this.properties.value;
   }
 
@@ -263,6 +305,7 @@ export class CloudbedsGatewayClient {
     path: string,
     body?: unknown,
     headers: Record<string, string> = {},
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<T> {
     if (!this.enabled) {
       throw new GatewayError(0, 'DISABLED', 'El gateway no está configurado');
@@ -279,7 +322,7 @@ export class CloudbedsGatewayClient {
           ...headers,
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       const timeout =

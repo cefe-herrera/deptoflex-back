@@ -42,13 +42,13 @@ describe('CloudbedsGatewayClient', () => {
             code: 'RO',
             active: true,
             writesEnabled: false,
-            cloudbedsUrl: 'https://hotels.cloudbeds.com/connect/111',
+            cloudbedsId: '111',
           },
           {
             code: 'DFC',
             active: true,
             writesEnabled: true,
-            cloudbedsUrl: 'https://hotels.cloudbeds.com/connect/179484',
+            cloudbedsId: '179484',
           },
         ],
       }),
@@ -64,6 +64,65 @@ describe('CloudbedsGatewayClient', () => {
     expect((init.headers as Record<string, string>)['x-api-key']).toBe(
       'cbgw_x',
     );
+  });
+
+  it('sin cloudbedsId (gateway viejo) cruza por cloudbedsUrl', async () => {
+    fetchMock.mockResolvedValue(
+      json(200, {
+        properties: [
+          {
+            code: 'DFC',
+            active: true,
+            writesEnabled: true,
+            cloudbedsUrl: 'https://hotels.cloudbeds.com/connect/179484',
+          },
+        ],
+      }),
+    );
+    await expect(client().resolvePropertyCode('179484')).resolves.toBe('DFC');
+  });
+
+  it('lista las activas y, si el gateway se cae, sigue con el último listado', async () => {
+    jest.useFakeTimers();
+    try {
+      const c = client();
+      fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+      await expect(c.activeProperties()).rejects.toMatchObject({
+        code: 'NETWORK',
+      });
+
+      fetchMock.mockResolvedValueOnce(
+        json(200, {
+          properties: [
+            {
+              code: 'A',
+              name: 'A',
+              currency: 'ARS',
+              active: true,
+              cloudbedsId: '1',
+            },
+            {
+              code: 'B',
+              name: 'B',
+              currency: 'ARS',
+              active: false,
+              cloudbedsId: '2',
+            },
+          ],
+        }),
+      );
+      const expected = [{ cloudbedsId: '1', name: 'A', currency: 'ARS' }];
+      await expect(c.activeProperties()).resolves.toEqual(expected);
+
+      jest.advanceTimersByTime(6 * 60_000);
+      fetchMock.mockResolvedValueOnce(json(200, { ok: true }));
+      await expect(c.activeProperties()).resolves.toEqual(expected);
+      // no vuelve a pedirlo enseguida
+      await c.activeProperties();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('encuentra la categoría ignorando mayúsculas y acentos', async () => {

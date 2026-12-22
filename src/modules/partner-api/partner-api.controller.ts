@@ -38,9 +38,9 @@ export class PartnerApiController {
 
   @Get('properties')
   @ApiOperation({
-    summary: 'Listar propiedades temporales disponibles para consulta',
+    summary: 'Listar propiedades temporales disponibles',
     description:
-      'Devuelve las propiedades activas cuya disponibilidad se puede consultar por API.',
+      'Propiedades activas para consultar disponibilidad y reservar. El listado puede cambiar: se suman y salen propiedades.',
   })
   listProperties() {
     return this.partner.listProperties();
