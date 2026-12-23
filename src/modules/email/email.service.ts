@@ -253,7 +253,10 @@ export class EmailService {
     });
   }
 
-  /** Confirmación al usuario de que su alta como embajador quedó registrada. */
+  /**
+   * Confirmación del alta de embajador: la cuenta ya opera; la documentación
+   * (necesaria para cobrar) queda sujeta a verificación.
+   */
   async sendAmbassadorRequestReceivedEmail(
     email: string,
     recipientName: string,
@@ -264,12 +267,15 @@ export class EmailService {
       'https://app.weflex.com.ar';
     const safeName = this.escapeHtml(recipientName);
     const docsBlock = documentationComplete
-      ? '<p>Recibimos tu documentación y el equipo de Weflex la va a revisar. Te avisamos si hace falta algo más.</p>'
-      : '<p>Todavía falta cargar parte de tu documentación. Podés completarla desde tu perfil cuando quieras.</p>';
+      ? '<p>Recibimos tu documentación y está en verificación. Te avisamos cuando quede aprobada para que puedas cobrar tus comisiones.</p>'
+      : '<p>Para cobrar tus comisiones necesitás completar tu documentación, que después verifica el equipo de Weflex. Podés cargarla desde tu perfil cuando quieras.</p>';
+    const cta = documentationComplete
+      ? { href: `${frontendUrl}/dashboard`, label: 'Ir a mi panel' }
+      : { href: `${frontendUrl}/dashboard/ambassador`, label: 'Completar documentación' };
 
     return this.send({
       to: email,
-      subject: 'Weflex - Recibimos tu alta como embajador',
+      subject: 'Weflex - Ya sos embajador',
       html: this.layout(
         '¡Ya sos embajador Weflex!',
         `
@@ -277,7 +283,7 @@ export class EmailService {
           <p>Tu alta en el Programa de Embajadores quedó registrada y tu cuenta ya está habilitada para operar.</p>
           ${docsBlock}
           <p style="text-align:center;margin:28px 0;">
-            <a href="${frontendUrl}/dashboard" style="${this.buttonStyle()}">Ir a mi panel</a>
+            <a href="${cta.href}" style="${this.buttonStyle()}">${cta.label}</a>
           </p>
           <p style="color:#64748b;font-size:13px;">Si no hiciste esta solicitud, respondé este mensaje o contactá al equipo de Weflex.</p>
         `,

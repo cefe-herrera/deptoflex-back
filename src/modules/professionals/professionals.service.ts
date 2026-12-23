@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ConflictException, BadRequestException, Logger } from '@nestjs/common';
 
-import { AmbassadorDocumentType } from '@prisma/client';
+import { AmbassadorDocumentType, PersonType } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -26,6 +26,7 @@ import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   getMissingAmbassadorDocTypes,
+  getRequiredAmbassadorDocTypes,
   isAmbassadorDocumentationComplete,
   getDocumentationReviewSummary,
   getAmbassadorOperationalSummary,
@@ -233,8 +234,63 @@ export class ProfessionalsService {
 
     if (!profile) throw new NotFoundException('Professional profile not found');
 
-    return profile;
+    const docTypes = profile.ambassadorDocuments.map((d) => d.documentType);
+    let documentationStatus: 'INCOMPLETE' | 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED';
+    if (!isAmbassadorDocumentationComplete(profile.personType, docTypes)) {
+      documentationStatus = 'INCOMPLETE';
+    } else if (profile.documentationApprovedAt) {
+      documentationStatus = 'APPROVED';
+    } else if (await this.getPendingDocumentationRejection(profile.id, profile.personType)) {
+      documentationStatus = 'REJECTED';
+    } else {
+      documentationStatus = 'PENDING_REVIEW';
+    }
 
+    return { ...profile, documentationStatus };
+
+  }
+
+  /**
+   * Si la última revisión de la documentación fue un rechazo y el embajador
+   * todavía no volvió a subir todos los documentos requeridos, devuelve qué
+   * subió desde entonces. Si no hay un rechazo pendiente de corregir, null.
+   */
+  private async getPendingDocumentationRejection(
+    profileId: string,
+    personType: PersonType | null,
+  ): Promise<{ requiredTypes: AmbassadorDocumentType[]; reuploadedTypes: AmbassadorDocumentType[] } | null> {
+    const lastReview = await this.prisma.activityLog.findFirst({
+      where: {
+        entityType: 'ProfessionalProfile',
+        entityId: profileId,
+        action: {
+          in: [
+            AMBASSADOR_AUDIT_ACTIONS.DOCUMENTATION_APPROVED,
+            AMBASSADOR_AUDIT_ACTIONS.DOCUMENTATION_REJECTED,
+          ],
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { action: true, createdAt: true },
+    });
+    if (lastReview?.action !== AMBASSADOR_AUDIT_ACTIONS.DOCUMENTATION_REJECTED) return null;
+
+    const uploads = await this.prisma.activityLog.findMany({
+      where: {
+        entityType: 'ProfessionalProfile',
+        entityId: profileId,
+        action: AMBASSADOR_AUDIT_ACTIONS.DOCUMENT_UPLOAD_CONFIRMED,
+        createdAt: { gt: lastReview.createdAt },
+      },
+      select: { metadata: true },
+    });
+    const reuploadedTypes = uploads
+      .map((u) => (u.metadata as { documentType?: AmbassadorDocumentType } | null)?.documentType)
+      .filter((t): t is AmbassadorDocumentType => !!t);
+
+    const requiredTypes = getRequiredAmbassadorDocTypes(personType);
+    if (requiredTypes.every((t) => reuploadedTypes.includes(t))) return null;
+    return { requiredTypes, reuploadedTypes };
   }
 
 
@@ -258,10 +314,25 @@ export class ProfessionalsService {
         where: { professionalProfileId: profile.id },
         select: { documentType: true },
       });
-      if (isAmbassadorDocumentationComplete(profile.personType, attachedDocs.map((d) => d.documentType))) {
+      // Con la documentación completa solo se puede volver a subir si todavía
+      // no fue aprobada (p. ej. para corregirla después de un rechazo).
+      if (
+        profile.documentationApprovedAt
+        && isAmbassadorDocumentationComplete(profile.personType, attachedDocs.map((d) => d.documentType))
+      ) {
         throw new ConflictException('Already an active ambassador');
       }
     }
+
+    const docsBefore = await this.prisma.ambassadorDocument.findMany({
+      where: { professionalProfileId: profile.id },
+      select: { documentType: true },
+    });
+    const wasComplete = isAmbassadorDocumentationComplete(
+      profile.personType,
+      docsBefore.map((d) => d.documentType),
+    );
+    const rejection = await this.getPendingDocumentationRejection(profile.id, profile.personType);
 
     try {
       await this.mediaService.attachAmbassadorDocuments(profile.id, userId, [
@@ -294,6 +365,29 @@ export class ProfessionalsService {
       where: { id: profile.id },
       data: { documentationApprovedAt: null, documentationApprovedById: null },
     });
+
+    // Se avisa a los admin cuando la documentación queda lista para verificar:
+    // al completarla por primera vez, o cuando termina de volver a subirla
+    // después de un rechazo.
+    if (profile.ambassadorRequestedAt) {
+      let readyForReview = false;
+      if (rejection) {
+        const reuploaded = new Set([...rejection.reuploadedTypes, documentType]);
+        readyForReview = rejection.requiredTypes.every((t) => reuploaded.has(t));
+      } else if (!wasComplete) {
+        const docsAfter = await this.prisma.ambassadorDocument.findMany({
+          where: { professionalProfileId: profile.id },
+          select: { documentType: true },
+        });
+        readyForReview = isAmbassadorDocumentationComplete(
+          profile.personType,
+          docsAfter.map((d) => d.documentType),
+        );
+      }
+      if (readyForReview) {
+        await this.safeNotify(() => this.notifications.notifyAmbassadorRequest(profile.id));
+      }
+    }
 
     return { confirmed: true, documentType };
   }
@@ -685,9 +779,12 @@ export class ProfessionalsService {
       dto.firstName?.trim() || profile.firstName?.trim() || 'embajador',
       missingDocTypes.length === 0,
     );
-    await this.safeNotify(() =>
-      this.notifications.notifyAmbassadorRequest(profile.id, missingDocTypes.length === 0),
-    );
+    // El alta es automática; lo que revisa un admin es la documentación. Se
+    // les avisa cuando está completa: acá si ya vino cargada, o al confirmar
+    // el último documento (confirmAmbassadorDocument).
+    if (missingDocTypes.length === 0) {
+      await this.safeNotify(() => this.notifications.notifyAmbassadorRequest(profile.id));
+    }
 
     return result;
 

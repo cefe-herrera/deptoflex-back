@@ -139,8 +139,11 @@ export class NotificationsService {
     return results.filter(Boolean);
   }
 
-  /** Avisa a los ADMIN (in-app, push y email según sus preferencias) de un alta de embajador. */
-  async notifyAmbassadorRequest(profileId: string, documentationComplete: boolean) {
+  /**
+   * Avisa a los ADMIN (in-app, push y email según sus preferencias) de que un
+   * embajador completó su documentación y está pendiente de verificación.
+   */
+  async notifyAmbassadorRequest(profileId: string) {
     const profile = await this.prisma.professionalProfile.findUnique({
       where: { id: profileId },
       select: { id: true, firstName: true, lastName: true, user: { select: { email: true } } },
@@ -150,10 +153,8 @@ export class NotificationsService {
     const name = `${profile.firstName ?? ''} ${profile.lastName ?? ''}`.trim() || profile.user.email;
     await this.sendToRole('ADMIN', {
       type: NotificationType.AMBASSADOR_REQUEST,
-      title: 'Nueva alta de embajador',
-      body: documentationComplete
-        ? `${name} se dio de alta como embajador. Revisá y aprobá su documentación.`
-        : `${name} se dio de alta como embajador. Todavía le falta cargar documentación.`,
+      title: 'Documentación de embajador para aprobar',
+      body: `${name} envió su documentación. Revisala y aprobala para que pueda cobrar sus comisiones.`,
       data: {
         professionalProfileId: profile.id,
         url: `/admin/ambassadors/${profile.id}`,
@@ -183,7 +184,7 @@ export class NotificationsService {
       DOCS_APPROVED: {
         type: NotificationType.AMBASSADOR_VERIFIED,
         title: 'Tu documentación fue aprobada',
-        body: 'El equipo de Weflex revisó y aprobó tu documentación de embajador.',
+        body: 'El equipo de Weflex verificó tu documentación. Ya podés cobrar tus comisiones.',
       },
       DOCS_REJECTED: {
         type: NotificationType.AMBASSADOR_REJECTED,
