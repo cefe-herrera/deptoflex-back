@@ -253,6 +253,38 @@ export class EmailService {
     });
   }
 
+  /** Confirmación al usuario de que su alta como embajador quedó registrada. */
+  async sendAmbassadorRequestReceivedEmail(
+    email: string,
+    recipientName: string,
+    documentationComplete: boolean,
+  ): Promise<boolean> {
+    const frontendUrl =
+      this.configService.get<string>('app.frontendUrl') ??
+      'https://app.weflex.com.ar';
+    const safeName = this.escapeHtml(recipientName);
+    const docsBlock = documentationComplete
+      ? '<p>Recibimos tu documentación y el equipo de Weflex la va a revisar. Te avisamos si hace falta algo más.</p>'
+      : '<p>Todavía falta cargar parte de tu documentación. Podés completarla desde tu perfil cuando quieras.</p>';
+
+    return this.send({
+      to: email,
+      subject: 'Weflex - Recibimos tu alta como embajador',
+      html: this.layout(
+        '¡Ya sos embajador Weflex!',
+        `
+          <p>Hola ${safeName},</p>
+          <p>Tu alta en el Programa de Embajadores quedó registrada y tu cuenta ya está habilitada para operar.</p>
+          ${docsBlock}
+          <p style="text-align:center;margin:28px 0;">
+            <a href="${frontendUrl}/dashboard" style="${this.buttonStyle()}">Ir a mi panel</a>
+          </p>
+          <p style="color:#64748b;font-size:13px;">Si no hiciste esta solicitud, respondé este mensaje o contactá al equipo de Weflex.</p>
+        `,
+      ),
+    });
+  }
+
   async sendAdminDirectEmail(
     email: string,
     recipientName: string,

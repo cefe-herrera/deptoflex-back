@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, Logger } from '@nestjs/common';
 
 import { AmbassadorDocumentType } from '@prisma/client';
 
@@ -23,6 +23,7 @@ import { RequestAmbassadorDto } from './dto/request-ambassador.dto';
 import { AgencyTeamMemberDto } from './dto/agency-team-member.dto';
 import { SendAmbassadorEmailDto } from './dto/send-ambassador-email.dto';
 import { EmailService } from '../email/email.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   getMissingAmbassadorDocTypes,
   isAmbassadorDocumentationComplete,
@@ -35,6 +36,7 @@ import {
 @Injectable()
 
 export class ProfessionalsService {
+  private readonly logger = new Logger(ProfessionalsService.name);
 
   constructor(
 
@@ -51,6 +53,7 @@ export class ProfessionalsService {
     private audit: AuditService,
 
     private emailService: EmailService,
+    private notifications: NotificationsService,
 
   ) {}
 
@@ -676,11 +679,30 @@ export class ProfessionalsService {
       },
     });
 
+    // El envío nunca rompe el alta: EmailService.send ya captura y loguea los errores.
+    await this.emailService.sendAmbassadorRequestReceivedEmail(
+      profile.user.email,
+      dto.firstName?.trim() || profile.firstName?.trim() || 'embajador',
+      missingDocTypes.length === 0,
+    );
+    await this.safeNotify(() =>
+      this.notifications.notifyAmbassadorRequest(profile.id, missingDocTypes.length === 0),
+    );
+
     return result;
 
   }
 
 
+
+  /** Las notificaciones nunca rompen la operación que las dispara. */
+  private async safeNotify(send: () => Promise<unknown>): Promise<void> {
+    try {
+      await send();
+    } catch (err) {
+      this.logger.error('No se pudo enviar la notificación de embajador', err instanceof Error ? err.stack : String(err));
+    }
+  }
 
   private async grantAmbassadorAccess(
     profileId: string,
@@ -727,6 +749,8 @@ export class ProfessionalsService {
       metadata: {},
     });
 
+    await this.safeNotify(() => this.notifications.notifyAmbassadorReview(id, 'APPROVED'));
+
     return { message: 'Ambassador approved' };
 
   }
@@ -759,6 +783,8 @@ export class ProfessionalsService {
       metadata: {},
     });
 
+    await this.safeNotify(() => this.notifications.notifyAmbassadorReview(id, 'DOCS_APPROVED'));
+
     return { message: 'Documentation approved' };
   }
 
@@ -780,6 +806,8 @@ export class ProfessionalsService {
       action: AMBASSADOR_AUDIT_ACTIONS.DOCUMENTATION_REJECTED,
       metadata: { notes: notes ?? null },
     });
+
+    await this.safeNotify(() => this.notifications.notifyAmbassadorReview(id, 'DOCS_REJECTED', notes));
 
     return { message: 'Documentation review rejected', profile };
   }
@@ -827,6 +855,8 @@ export class ProfessionalsService {
       metadata: {},
     });
 
+    await this.safeNotify(() => this.notifications.notifyAmbassadorReview(id, 'REJECTED'));
+
     return { message: 'Ambassador rejected' };
 
   }
@@ -855,6 +885,8 @@ export class ProfessionalsService {
       action: AMBASSADOR_AUDIT_ACTIONS.REQUEST_SUSPENDED,
       metadata: {},
     });
+
+    await this.safeNotify(() => this.notifications.notifyAmbassadorReview(id, 'SUSPENDED'));
 
     return suspended;
 

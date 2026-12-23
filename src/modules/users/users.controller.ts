@@ -5,6 +5,7 @@ import {
 import type { Request } from 'express';
 import { UsersService } from './users.service';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { AdminUpdateUserDto } from './dto/admin-update-user.dto';
 import { AssignRoleDto } from './dto/assign-role.dto';
 import { SendInvitationDto } from './dto/send-invitation.dto';
 import { CurrentUser, type CurrentUserPayload } from '../../common/decorators/current-user.decorator';
@@ -99,11 +100,16 @@ export class UsersController {
   @Roles('ADMIN')
   @ApiOperation({
     summary: 'Actualizar usuario',
-    description: 'Modifica datos de cualquier usuario. Solo ADMIN.',
+    description: 'Modifica nombre, apellido y teléfono de cualquier usuario, y lo da de baja o reactiva con `isActive`. Solo ADMIN.',
   })
   @ApiParam({ name: 'id', type: String, format: 'uuid' })
-  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateUserDto) {
-    return this.usersService.update(id, dto);
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AdminUpdateUserDto,
+    @CurrentUser() user: CurrentUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.usersService.adminUpdate(id, dto, user.id, req.ip);
   }
 
   @Delete(':id')
@@ -111,11 +117,15 @@ export class UsersController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
     summary: 'Eliminar usuario (soft delete)',
-    description: 'Marca al usuario como eliminado sin borrarlo físicamente. Solo ADMIN.',
+    description: 'Marca al usuario como eliminado sin borrarlo físicamente y libera su email para que pueda volver a registrarse. Solo ADMIN.',
   })
   @ApiParam({ name: 'id', type: String, format: 'uuid' })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.usersService.softDelete(id);
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: CurrentUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.usersService.softDelete(id, user.id, req.ip);
   }
 
   @Post(':id/roles')

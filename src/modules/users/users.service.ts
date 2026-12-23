@@ -6,11 +6,13 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TokenService } from '../auth/token.service';
 import { AuditService } from '../../common/services/audit.service';
 import { EmailService } from '../email/email.service';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { AdminUpdateUserDto } from './dto/admin-update-user.dto';
 
 const USER_ROLE_SELECT = {
   roleId: true,
@@ -111,6 +113,7 @@ export class UsersService {
           email: true,
           firstName: true,
           lastName: true,
+          phone: true,
           emailVerified: true,
           isActive: true,
           createdAt: true,
@@ -132,6 +135,7 @@ export class UsersService {
         email: true,
         firstName: true,
         lastName: true,
+        phone: true,
         emailVerified: true,
         isActive: true,
         createdAt: true,
@@ -158,9 +162,101 @@ export class UsersService {
     });
   }
 
-  async softDelete(id: string) {
-    await this.findOne(id);
-    await this.prisma.user.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+  /**
+   * Edición de un usuario por un ADMIN: datos básicos y baja/reactivación.
+   * Dar de baja corta el acceso de inmediato (se revocan las sesiones).
+   */
+  async adminUpdate(
+    id: string,
+    dto: AdminUpdateUserDto,
+    actorId: string,
+    ipAddress?: string,
+  ) {
+    const current = await this.findOne(id);
+
+    if (dto.isActive === false && id === actorId) {
+      throw new BadRequestException('No podés darte de baja a vos mismo');
+    }
+
+    const data: Prisma.UserUpdateInput = {};
+    const changed: string[] = [];
+    if (dto.firstName !== undefined && dto.firstName !== current.firstName) {
+      data.firstName = dto.firstName;
+      changed.push('firstName');
+    }
+    if (dto.lastName !== undefined && dto.lastName !== current.lastName) {
+      data.lastName = dto.lastName;
+      changed.push('lastName');
+    }
+    if (dto.phone !== undefined && (dto.phone || null) !== current.phone) {
+      data.phone = dto.phone || null;
+      changed.push('phone');
+    }
+    const activeChanged =
+      dto.isActive !== undefined && dto.isActive !== current.isActive;
+    if (activeChanged) data.isActive = dto.isActive;
+
+    if (changed.length === 0 && !activeChanged) return current;
+
+    await this.prisma.user.update({ where: { id }, data });
+
+    if (changed.length > 0) {
+      await this.auditService.log({
+        actorId,
+        entityType: 'User',
+        entityId: id,
+        action: 'USER_UPDATED',
+        metadata: { fields: changed },
+        ipAddress,
+      });
+    }
+    if (activeChanged) {
+      await this.auditService.log({
+        actorId,
+        entityType: 'User',
+        entityId: id,
+        action: dto.isActive ? 'USER_REACTIVATED' : 'USER_DEACTIVATED',
+        ipAddress,
+      });
+      if (!dto.isActive) await this.tokenService.revokeAllUserSessions(id);
+    }
+
+    return this.findOne(id);
+  }
+
+  async softDelete(id: string, actorId: string, ipAddress?: string) {
+    const user = await this.findOne(id);
+    if (id === actorId) {
+      throw new BadRequestException('No podés eliminar tu propio usuario');
+    }
+    // El email es único en la tabla: se reemplaza por un marcador para que la
+    // dirección quede libre y pueda volver a registrarse. El original queda en
+    // el log de auditoría.
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id },
+        data: {
+          deletedAt: new Date(),
+          isActive: false,
+          email: `deleted-${id}@deleted.invalid`,
+        },
+      }),
+      // Si era miembro de una agencia, la invitación vuelve a quedar pendiente
+      // para que se vincule de nuevo al registrarse.
+      this.prisma.agencyTeamMember.updateMany({
+        where: { userId: id },
+        data: { userId: null },
+      }),
+    ]);
+    await this.tokenService.revokeAllUserSessions(id);
+    await this.auditService.log({
+      actorId,
+      entityType: 'User',
+      entityId: id,
+      action: 'USER_DELETED',
+      metadata: { email: user.email },
+      ipAddress,
+    });
   }
 
   async assignRole(

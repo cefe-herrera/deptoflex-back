@@ -87,19 +87,29 @@ export class NotificationsService {
     const unreadCount = await this.unreadCount(input.userId);
     this.gateway.emitToUser(input.userId, 'notification:unread-count', { count: unreadCount });
 
+    // Se espera la entrega: en serverless lo que queda sin esperar puede cortarse
+    // cuando termina la respuesta. Un fallo de push o email nunca rompe el flujo.
+    const deliveries: Promise<unknown>[] = [];
+
     if (prefs.pushEnabled) {
-      this.pushToDevices(input.userId, {
-        title: input.title,
-        body: input.body,
-        data: input.data,
-      }).catch((err) => this.logger.error('pushToDevices failed', err));
+      deliveries.push(
+        this.pushToDevices(input.userId, {
+          title: input.title,
+          body: input.body,
+          data: input.data,
+        }).catch((err) => this.logger.error('pushToDevices failed', err)),
+      );
     }
 
     if (prefs.emailEnabled) {
-      this.sendNotificationEmail(input.userId, input.title, input.body, input.data?.url).catch((err) =>
-        this.logger.error('sendNotificationEmail failed', err),
+      deliveries.push(
+        this.sendNotificationEmail(input.userId, input.title, input.body, input.data?.url).catch((err) =>
+          this.logger.error('sendNotificationEmail failed', err),
+        ),
       );
     }
+
+    await Promise.all(deliveries);
 
     return notif;
   }
@@ -127,6 +137,76 @@ export class NotificationsService {
       users.map((u) => this.sendToUser({ ...input, userId: u.id }, options)),
     );
     return results.filter(Boolean);
+  }
+
+  /** Avisa a los ADMIN (in-app, push y email según sus preferencias) de un alta de embajador. */
+  async notifyAmbassadorRequest(profileId: string, documentationComplete: boolean) {
+    const profile = await this.prisma.professionalProfile.findUnique({
+      where: { id: profileId },
+      select: { id: true, firstName: true, lastName: true, user: { select: { email: true } } },
+    });
+    if (!profile) return;
+
+    const name = `${profile.firstName ?? ''} ${profile.lastName ?? ''}`.trim() || profile.user.email;
+    await this.sendToRole('ADMIN', {
+      type: NotificationType.AMBASSADOR_REQUEST,
+      title: 'Nueva alta de embajador',
+      body: documentationComplete
+        ? `${name} se dio de alta como embajador. Revisá y aprobá su documentación.`
+        : `${name} se dio de alta como embajador. Todavía le falta cargar documentación.`,
+      data: {
+        professionalProfileId: profile.id,
+        url: `/admin/ambassadors/${profile.id}`,
+      },
+    });
+  }
+
+  /** Avisa al embajador del resultado de una revisión hecha por el equipo de Weflex. */
+  async notifyAmbassadorReview(
+    profileId: string,
+    outcome: 'APPROVED' | 'DOCS_APPROVED' | 'DOCS_REJECTED' | 'REJECTED' | 'SUSPENDED',
+    notes?: string | null,
+  ) {
+    const profile = await this.prisma.professionalProfile.findUnique({
+      where: { id: profileId },
+      select: { id: true, userId: true },
+    });
+    if (!profile) return;
+
+    const reason = notes?.trim() ? ` Motivo: ${notes.trim()}` : '';
+    const messages = {
+      APPROVED: {
+        type: NotificationType.AMBASSADOR_VERIFIED,
+        title: 'Tu alta como embajador fue aprobada',
+        body: 'Ya podés operar como embajador Weflex.',
+      },
+      DOCS_APPROVED: {
+        type: NotificationType.AMBASSADOR_VERIFIED,
+        title: 'Tu documentación fue aprobada',
+        body: 'El equipo de Weflex revisó y aprobó tu documentación de embajador.',
+      },
+      DOCS_REJECTED: {
+        type: NotificationType.AMBASSADOR_REJECTED,
+        title: 'Tu documentación necesita cambios',
+        body: `El equipo de Weflex revisó tu documentación y no pudo aprobarla.${reason} Revisala desde tu perfil.`,
+      },
+      REJECTED: {
+        type: NotificationType.AMBASSADOR_REJECTED,
+        title: 'Tu solicitud de embajador fue rechazada',
+        body: 'El equipo de Weflex no aprobó tu solicitud. Podés volver a enviarla desde tu perfil.',
+      },
+      SUSPENDED: {
+        type: NotificationType.AMBASSADOR_REJECTED,
+        title: 'Tu cuenta de embajador fue suspendida',
+        body: 'El equipo de Weflex suspendió tu acceso como embajador. Contactanos si tenés dudas.',
+      },
+    } as const;
+
+    await this.sendToUser({
+      userId: profile.userId,
+      ...messages[outcome],
+      data: { professionalProfileId: profile.id, url: '/dashboard/ambassador' },
+    });
   }
 
   async notifyNewLead(leadId: string) {

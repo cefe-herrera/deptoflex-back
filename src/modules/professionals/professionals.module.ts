@@ -6,9 +6,10 @@ import { MediaModule } from '../media/media.module';
 import { CommissionsModule } from '../commissions/commissions.module';
 import { AuthModule } from '../auth/auth.module';
 import { EmailModule } from '../email/email.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
-  imports: [MediaModule, CommissionsModule, AuthModule, EmailModule],
+  imports: [MediaModule, CommissionsModule, AuthModule, EmailModule, NotificationsModule],
   controllers: [ProfessionalsController],
   providers: [ProfessionalsService, AgencyTeamService],
   exports: [ProfessionalsService, AgencyTeamService],
