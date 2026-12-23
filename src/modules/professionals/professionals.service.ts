@@ -121,6 +121,9 @@ export class ProfessionalsService {
 
       this.prisma.professionalProfile.findMany({
 
+        // Los usuarios eliminados no aparecen en el listado.
+        where: { user: { deletedAt: null } },
+
         skip,
 
         take: limit,
@@ -141,7 +144,7 @@ export class ProfessionalsService {
 
       }),
 
-      this.prisma.professionalProfile.count(),
+      this.prisma.professionalProfile.count({ where: { user: { deletedAt: null } } }),
 
     ]);
 

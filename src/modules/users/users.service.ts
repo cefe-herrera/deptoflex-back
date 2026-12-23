@@ -200,6 +200,20 @@ export class UsersService {
 
     await this.prisma.user.update({ where: { id }, data });
 
+    // El perfil de una persona repite nombre, apellido y teléfono (es lo que
+    // muestra el listado de embajadores): se mantiene en sincronía. En una
+    // agencia esos campos guardan la razón social, así que no se tocan.
+    if (changed.length > 0 && current.professionalProfile && current.professionalProfile.personType !== 'COMPANY') {
+      await this.prisma.professionalProfile.update({
+        where: { id: current.professionalProfile.id },
+        data: {
+          ...(changed.includes('firstName') && { firstName: dto.firstName }),
+          ...(changed.includes('lastName') && { lastName: dto.lastName }),
+          ...(changed.includes('phone') && { phone: dto.phone || null }),
+        },
+      });
+    }
+
     if (changed.length > 0) {
       await this.auditService.log({
         actorId,
