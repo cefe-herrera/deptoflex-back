@@ -39,7 +39,7 @@ export class UsersService {
     if (configured && !configured.includes('localhost')) {
       return configured;
     }
-    return 'https://weflex.com.ar';
+    return 'https://app.weflex.com.ar';
   }
 
   buildRegistrationLink(email?: string): string {

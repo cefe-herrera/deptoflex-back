@@ -52,7 +52,7 @@ export class AgencyTeamService {
     if (configured && !configured.includes('localhost')) {
       return configured;
     }
-    return 'https://weflex.com.ar';
+    return 'https://app.weflex.com.ar';
   }
 
   private buildRegistrationLink(email: string): string {
