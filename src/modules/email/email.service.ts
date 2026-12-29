@@ -18,7 +18,7 @@ export class EmailService {
 
   async sendVerificationEmail(email: string, token: string): Promise<boolean> {
     const appUrl = this.configService.get<string>('app.url');
-    const verifyLink = `https://deptoflex-back.vercel.app/api/v1/auth/verify-email?token=${token}`;
+    const verifyLink = `${appUrl}/api/v1/auth/verify-email?token=${token}`;
 
     return this.send({
       to: email,
@@ -262,9 +262,7 @@ export class EmailService {
     recipientName: string,
     documentationComplete: boolean,
   ): Promise<boolean> {
-    const frontendUrl =
-      this.configService.get<string>('app.frontendUrl') ??
-      'https://app.weflex.com.ar';
+    const frontendUrl = this.configService.getOrThrow<string>('app.frontendUrl');
     const safeName = this.escapeHtml(recipientName);
     const docsBlock = documentationComplete
       ? '<p>Recibimos tu documentación y está en verificación. Te avisamos cuando quede aprobada para que puedas cobrar tus comisiones.</p>'

@@ -5,7 +5,7 @@
 | Dato | Valor |
 |---|---|
 | Base URL (dev) | `http://localhost:3000/api/v1` |
-| Base URL (prod) | `https://api.deptoflex.com/api/v1` |
+| Base URL (prod) | `{APP_URL}/api/v1` |
 | Formato | JSON (`Content-Type: application/json`) |
 | Autenticación | Bearer Token en el header `Authorization` |
 

@@ -595,7 +595,7 @@ async syncAllConnectedProperties() {
 # Cloudbeds OAuth App (crear en https://hotels.cloudbeds.com/api/v1.2/docs)
 CLOUDBEDS_CLIENT_ID=your_client_id
 CLOUDBEDS_CLIENT_SECRET=your_client_secret
-CLOUDBEDS_REDIRECT_URI=https://api.deptoflex.com/api/v1/integrations/cloudbeds/callback
+CLOUDBEDS_REDIRECT_URI={APP_URL}/api/v1/integrations/cloudbeds/callback
 CLOUDBEDS_WEBHOOK_SECRET=your_webhook_secret
 
 # Cifrado de tokens en DB (32 bytes en hex)

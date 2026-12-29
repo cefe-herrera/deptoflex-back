@@ -568,8 +568,6 @@ export class ApiOrganizationService {
   }
 
   private frontendUrl(): string {
-    return (
-      this.config.get<string>('app.frontendUrl') ?? 'https://app.weflex.com.ar'
-    ).replace(/\/$/, '');
+    return this.config.getOrThrow<string>('app.frontendUrl').replace(/\/$/, '');
   }
 }

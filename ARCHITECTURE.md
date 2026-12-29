@@ -267,7 +267,7 @@ R2_ACCESS_KEY_ID=your-access-key-id
 R2_SECRET_ACCESS_KEY=your-secret-access-key
 R2_BUCKET=deptoflex-media
 R2_PUBLIC_BASE_URL=https://media.yourdomain.com
-APP_ALLOWED_ORIGINS=http://localhost:3001,https://app.deptoflex.com
+APP_ALLOWED_ORIGINS=http://localhost:3001,{FRONTEND_URL}
 ```
 
 ---

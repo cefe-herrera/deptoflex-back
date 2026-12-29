@@ -238,4 +238,4 @@ Migraciones: `20261109120000_partner_api`, `20261109140000_partner_api_optional_
 
 **Fuente por organización:** cada organización puede tener su propia fuente (`api_clients.cloudbeds_source`, editable por el admin en el detalle de la organización o con `PATCH /admin/api-clients/:id { "cloudbedsSource": "DEPPTO" }`; `null` la quita). Con ella se cotizan y crean sus reservas, así en Cloudbeds figuran como creadas por ese partner sin afectar a los demás. La fuente tiene que existir con ese nombre exacto en cada propiedad de Cloudbeds y tener asignados los mismos impuestos que la predeterminada: si no, Cloudbeds cotiza otro total y la solicitud queda en revisión manual por diferencia de precio.
 | `CLOUDBEDS_GATEWAY_DEFAULT_COUNTRY` | País del huésped si el partner no manda `nationality` (default `Argentina`) |
-| `NEXT_PUBLIC_PARTNER_API_URL` (front) | URL que muestra la documentación al partner (default `https://deptoflex-back.vercel.app/api/v1`) |
+| `NEXT_PUBLIC_PARTNER_API_URL` (front) | URL que muestra la documentación al partner (default: `NEXT_PUBLIC_API_URL`) |

@@ -23,7 +23,7 @@ Script para pegar en el campo de **JavaScript personalizado** del Booking Engine
 
 | Variable | Ejemplo prod |
 |----------|--------------|
-| `BACKEND_ENDPOINT` | `https://deptoflex-back.vercel.app/api/v1/ambassadors/cloudbeds-reservation` |
+| `BACKEND_ENDPOINT` | `{APP_URL}/api/v1/ambassadors/cloudbeds-reservation` |
 
 ## Script
 
@@ -32,7 +32,7 @@ Script para pegar en el campo de **JavaScript personalizado** del Booking Engine
 (function () {
   console.log('[Ambassador Tracking] Script cargado dentro de Cloudbeds');
 
-  var BACKEND_ENDPOINT = 'https://deptoflex-back.vercel.app/api/v1/ambassadors/cloudbeds-reservation';
+  var BACKEND_ENDPOINT = '{APP_URL}/api/v1/ambassadors/cloudbeds-reservation';
 
   function getQueryParam(name) {
     return new URLSearchParams(window.location.search).get(name);

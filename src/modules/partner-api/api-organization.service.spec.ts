@@ -64,7 +64,10 @@ function makeService(overrides: Record<string, unknown> = {}) {
     revokeAllUserSessions: jest.fn(),
   };
   const audit = { log: jest.fn() };
-  const config = { get: jest.fn().mockReturnValue('http://localhost:3001') };
+  const config = {
+    get: jest.fn().mockReturnValue('http://localhost:3001'),
+    getOrThrow: jest.fn().mockReturnValue('http://localhost:3001'),
+  };
   const service = new ApiOrganizationService(
     prisma as never,
     email as never,

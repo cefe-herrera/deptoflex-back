@@ -37,11 +37,7 @@ export class UsersService {
   ) {}
 
   private getRegisterBaseUrl(): string {
-    const configured = this.configService.get<string>('app.frontendUrl')?.replace(/\/$/, '');
-    if (configured && !configured.includes('localhost')) {
-      return configured;
-    }
-    return 'https://app.weflex.com.ar';
+    return this.configService.getOrThrow<string>('app.frontendUrl').replace(/\/$/, '');
   }
 
   buildRegistrationLink(email?: string): string {

@@ -72,6 +72,16 @@ async function bootstrap() {
     swaggerOptions: { persistAuthorization: true },
   });
 
+  if (config.get<string>('app.nodeEnv') === 'production') {
+    for (const [envName, key] of [['APP_URL', 'app.url'], ['FRONTEND_URL', 'app.frontendUrl']]) {
+      if ((config.get<string>(key) ?? '').includes('localhost')) {
+        console.error(
+          `[config] ${envName} no está definida en producción: los links de emails y webhooks van a apuntar a localhost.`,
+        );
+      }
+    }
+  }
+
   const port = config.get<number>('app.port') ?? 3000;
   await app.listen(port);
   console.log(`DeptoFlex API running on port ${port}`);
