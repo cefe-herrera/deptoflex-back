@@ -102,6 +102,18 @@ export class CloudbedsPublicBookingProvider implements BookingProvider {
   private activeRequests = 0;
   private readonly requestWaiters: Array<() => void> = [];
 
+  /**
+   * Agente keep-alive: reutiliza la conexión TCP/TLS entre la búsqueda y las
+   * cotizaciones del carrito en vez de pagar un handshake por request.
+   */
+  private readonly agent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15_000,
+    maxSockets: Number(process.env.CLOUDBEDS_MAX_SOCKETS ?? 8),
+    maxFreeSockets: 4,
+    timeout: 60_000,
+  });
+
   constructor(private readonly externalRequests: ExternalRequestService) {}
 
   private logCloudbedsRequest(
@@ -521,6 +533,7 @@ export class CloudbedsPublicBookingProvider implements BookingProvider {
           host: url.hostname,
           port: url.port || 443,
           path: `${url.pathname}${url.search}`,
+          agent: this.agent,
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             'Content-Length': Buffer.byteLength(body),
@@ -854,6 +867,7 @@ export class CloudbedsPublicBookingProvider implements BookingProvider {
           host: url.hostname,
           port: url.port || 443,
           path: `${url.pathname}${url.search}`,
+          agent: this.agent,
           headers: {
             'User-Agent': this.userAgent,
             Accept: '*/*',

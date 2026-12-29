@@ -175,6 +175,8 @@ export class PartnerApiService {
         lang: dto.lang,
       },
       logContext,
+      // Los partners no vuelven a consultar: el precio final tiene que venir ya.
+      { waitForQuotes: true },
     );
 
     const meta = result.meta ?? {};

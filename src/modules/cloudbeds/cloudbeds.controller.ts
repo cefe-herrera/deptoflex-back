@@ -62,7 +62,7 @@ export class CloudbedsController {
   @ApiOperation({
     summary: 'Buscar disponibilidad y tarifas en Cloudbeds (público)',
     description:
-      'Consulta el booking engine público de Cloudbeds para una propiedad local mapeada y devuelve habitaciones disponibles con tarifas, fotos, amenities, comparación con OTAs (si está disponible) y mapeo a unidades locales. Cachea resultados 5-15 min y persiste un snapshot de auditoría. Solo lectura: para concretar la reserva se debe usar `POST /reservation-intents` y redirigir al motor oficial. Rate-limited a 120 req/min por IP.',
+      'Consulta el booking engine público de Cloudbeds para una propiedad local mapeada y devuelve habitaciones disponibles con tarifas, fotos, amenities, comparación con OTAs (si está disponible) y mapeo a unidades locales. Cachea resultados 5 min (y sirve el caché vencido hace poco mientras revalida en segundo plano) y persiste un snapshot de auditoría. Responde sin esperar al carrito de Cloudbeds: las tarifas sin precio final salen con `priceStatus=SUBTOTAL` y `meta.quotesPending=true`; al volver a consultar, los precios finales ya están en caché. Solo lectura: para concretar la reserva se debe usar `POST /reservation-intents` y redirigir al motor oficial. Rate-limited a 120 req/min por IP.',
   })
   searchAvailability(
     @Body() dto: SearchAvailabilityDto,

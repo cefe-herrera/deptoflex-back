@@ -11,6 +11,11 @@ const futureDate = (offsetDays: number): string => {
   return d.toISOString().slice(0, 10);
 };
 
+/** Deja correr las promesas en segundo plano (cotizaciones, revalidación). */
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+};
+
 const fakeProvider = (): jest.Mocked<BookingProvider> => ({
   providerName: 'fake',
   searchAvailability: jest.fn(),
@@ -207,9 +212,67 @@ describe('CloudbedsService', () => {
       expect(out.rooms).toHaveLength(1);
       expect(out.rooms[0].roomTypeId).toBe('999');
     });
+
+    it('sirve el caché vencido hace poco y revalida en segundo plano', async () => {
+      const provider = fakeProvider();
+      const fresh = buildResult({ totalAvailable: 7 });
+      provider.searchAvailability.mockResolvedValue(fresh);
+      const cache = fakeCache();
+      cache.getStale.mockReturnValue(buildResult({ totalAvailable: 3 }));
+      const snapshots = fakeSnapshots();
+
+      const svc = new CloudbedsService(
+        fakePrisma({ id: 'p1', name: 'P', cloudbedsWidgetPropertyId: '179484' }),
+        cache,
+        snapshots,
+        provider,
+      );
+      const out = await svc.searchAvailability({
+        propertyId: '179484',
+        checkin: futureDate(7),
+        checkout: futureDate(9),
+      });
+
+      expect(out.totalAvailable).toBe(3);
+      expect(out.meta).toMatchObject({ fromCache: true, revalidating: true });
+      expect(out.meta?.stale).toBeUndefined();
+
+      await flush();
+      expect(provider.searchAvailability).toHaveBeenCalledTimes(1);
+      expect(cache.set).toHaveBeenCalledWith('cache-key', fresh);
+      expect(snapshots.record).toHaveBeenCalled();
+    });
+
+    it('deduplica búsquedas idénticas concurrentes en una sola llamada a Cloudbeds', async () => {
+      const provider = fakeProvider();
+      let resolve!: (r: AvailabilityResult) => void;
+      provider.searchAvailability.mockReturnValue(
+        new Promise<AvailabilityResult>((r) => { resolve = r; }),
+      );
+      const svc = new CloudbedsService(
+        fakePrisma({ id: 'p1', name: 'P', cloudbedsWidgetPropertyId: '179484' }),
+        fakeCache(),
+        fakeSnapshots(),
+        provider,
+      );
+      const dto = { propertyId: '179484', checkin: futureDate(7), checkout: futureDate(9) };
+      const a = svc.searchAvailability(dto);
+      const b = svc.searchAvailability(dto);
+      await flush();
+      resolve(buildResult());
+      const [outA, outB] = await Promise.all([a, b]);
+
+      expect(provider.searchAvailability).toHaveBeenCalledTimes(1);
+      expect(outA.totalAvailable).toBe(1);
+      expect(outB.totalAvailable).toBe(1);
+    });
   });
 
   describe('precio final por tarifa', () => {
+    // Estos casos verifican el mapeo del carrito: se espera a las cotizaciones.
+    beforeAll(() => { process.env.CLOUDBEDS_QUOTE_WAIT_MS = '2000'; });
+    afterAll(() => { delete process.env.CLOUDBEDS_QUOTE_WAIT_MS; });
+
     const totals = (over: Record<string, unknown> = {}) => ({
       subtotal: 57000,
       taxesTotal: 14250,
@@ -310,6 +373,125 @@ describe('CloudbedsService', () => {
       provider.calculateTotals.mockRejectedValue(new Error('upstream'));
       const out = await run(provider);
       expect(out.rooms[0]).toMatchObject({ priceStatus: 'SUBTOTAL', finalAmount: null });
+      expect(out.meta?.quotesPending).toBe(false);
+    });
+
+    it('no cotiza las cocheras', async () => {
+      const provider = fakeProvider();
+      provider.calculateTotals.mockResolvedValue(totals() as never);
+      const base = buildResult().rooms[0];
+      provider.searchAvailability.mockResolvedValue(
+        buildResult({
+          rooms: [
+            { ...base, roomTypeId: 'c', rateId: 'cochera', name: 'Cochera', title: 'Cochera', totalAmount: 5000 },
+            { ...base, roomTypeId: 'm', rateId: 'mono', name: 'Monoambiente + cochera', title: 'Monoambiente + cochera', totalAmount: 57000 },
+          ],
+        }),
+      );
+      const svc = new CloudbedsService(
+        fakePrisma({ id: 'p1', name: 'P', cloudbedsWidgetPropertyId: '256637' }),
+        fakeCache(),
+        fakeSnapshots(),
+        provider,
+      );
+      const out = await svc.searchAvailability({
+        propertyId: '256637',
+        checkin: futureDate(7),
+        checkout: futureDate(8),
+      });
+      expect(provider.calculateTotals).toHaveBeenCalledTimes(1);
+      expect(provider.calculateTotals.mock.calls[0][0].rates[0].rateId).toBe('mono');
+      expect(out.rooms.map((r) => [r.rateId, r.priceStatus])).toEqual([
+        ['cochera', 'SUBTOTAL'],
+        ['mono', 'FINAL'],
+      ]);
+    });
+  });
+
+  describe('cotizaciones sin bloquear la respuesta', () => {
+    const totals = {
+      subtotal: 57000, taxesTotal: 14250, feesTotal: 0, grandTotal: 71250,
+      priceStatus: 'FINAL', taxes: [{ id: '1', name: 'IVA', amount: 14250 }], fees: [],
+    };
+
+    const build = (provider: jest.Mocked<BookingProvider>) => {
+      provider.searchAvailability.mockResolvedValue(
+        buildResult({ rooms: [{ ...buildResult().rooms[0], rateId: 'r1', totalAmount: 57000 }] }),
+      );
+      return new CloudbedsService(
+        fakePrisma({ id: 'p1', name: 'P', cloudbedsWidgetPropertyId: '256637' }),
+        fakeCache(),
+        fakeSnapshots(),
+        provider,
+      );
+    };
+    const dto = { propertyId: '256637', checkin: futureDate(7), checkout: futureDate(8) };
+
+    it('responde con SUBTOTAL y quotesPending mientras el carrito no contestó; la siguiente búsqueda trae el precio final', async () => {
+      const provider = fakeProvider();
+      let resolve!: (v: unknown) => void;
+      provider.calculateTotals.mockReturnValue(new Promise((r) => { resolve = r; }) as never);
+      const svc = build(provider);
+
+      const first = await svc.searchAvailability(dto);
+      expect(first.rooms[0]).toMatchObject({ priceStatus: 'SUBTOTAL', finalAmount: null });
+      expect(first.meta?.quotesPending).toBe(true);
+
+      resolve(totals);
+      await flush();
+
+      const second = await svc.searchAvailability(dto);
+      expect(second.rooms[0]).toMatchObject({ priceStatus: 'FINAL', finalAmount: 71250 });
+      expect(second.meta?.quotesPending).toBe(false);
+      // La cotización salió del caché: una sola ida al carrito.
+      expect(provider.calculateTotals).toHaveBeenCalledTimes(1);
+    });
+
+    it('con waitForQuotes espera al carrito y devuelve el precio final en la misma respuesta', async () => {
+      const provider = fakeProvider();
+      provider.calculateTotals.mockImplementation(
+        () => new Promise((r) => setTimeout(() => r(totals as never), 20)),
+      );
+      const svc = build(provider);
+
+      const out = await svc.searchAvailability(dto, undefined, { waitForQuotes: true });
+      expect(out.rooms[0]).toMatchObject({ priceStatus: 'FINAL', finalAmount: 71250 });
+      expect(out.meta?.quotesPending).toBe(false);
+    });
+
+    it('una cotización fallida no queda pendiente ni se reintenta en cada búsqueda', async () => {
+      const provider = fakeProvider();
+      provider.calculateTotals.mockRejectedValue(new Error('upstream'));
+      const svc = build(provider);
+
+      const first = await svc.searchAvailability(dto);
+      expect(first.meta?.quotesPending).toBe(true);
+      await flush();
+
+      const second = await svc.searchAvailability(dto);
+      expect(second.rooms[0].priceStatus).toBe('SUBTOTAL');
+      expect(second.meta?.quotesPending).toBe(false);
+      expect(provider.calculateTotals).toHaveBeenCalledTimes(1);
+    });
+
+    it('no cotiza ni marca pendiente cuando se sirve un resultado stale', async () => {
+      const provider = fakeProvider();
+      provider.searchAvailability.mockRejectedValue(new Error('down'));
+      provider.calculateTotals.mockResolvedValue(totals as never);
+      const cache = fakeCache();
+      // Vencido hace más que la ventana SWR pero dentro de las 24 h de emergencia.
+      cache.getStale.mockImplementation((_key: string, maxStaleMs?: number) =>
+        maxStaleMs == null ? buildResult() : null,
+      );
+      const svc = new CloudbedsService(
+        fakePrisma({ id: 'p1', name: 'P', cloudbedsWidgetPropertyId: '179484' }),
+        cache,
+        fakeSnapshots(),
+        provider,
+      );
+      const out = await svc.searchAvailability({ propertyId: '179484', checkin: futureDate(7), checkout: futureDate(9) });
+      expect(out.meta).toMatchObject({ fromCache: true, stale: true, quotesPending: false });
+      expect(provider.calculateTotals).not.toHaveBeenCalled();
     });
   });
 });

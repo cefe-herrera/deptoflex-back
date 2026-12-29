@@ -67,8 +67,35 @@ CLOUDBEDS_RESERVATION_BASE_URL=https://hotels.cloudbeds.com
 CLOUDBEDS_HTTP_USER_AGENT=deptoflex-backend/1.0 (+integration)
 CLOUDBEDS_HTTP_TIMEOUT_MS=10000
 CLOUDBEDS_CACHE_TTL_MS=300000           # 5 min
+CLOUDBEDS_CACHE_STALE_SERVE_MS=1800000  # 30 min: caché vencido que se sirve igual mientras se revalida
 CLOUDBEDS_INTENT_TTL_MS=1800000         # 30 min
+CLOUDBEDS_MAX_CONCURRENT=3              # requests simultáneas a Cloudbeds
+CLOUDBEDS_MAX_SOCKETS=8                 # conexiones keep-alive hacia Cloudbeds
+CLOUDBEDS_QUOTE_WAIT_MS=0               # cuánto espera la búsqueda a las cotizaciones del carrito (0: responde ya)
+CLOUDBEDS_QUOTE_CACHE_TTL_MS=300000     # caché de cotizaciones (default: CLOUDBEDS_CACHE_TTL_MS)
+CLOUDBEDS_QUOTE_FAIL_TTL_MS=60000       # cuánto se recuerda una cotización fallida
+CLOUDBEDS_QUOTE_MAX_PER_MIN=30          # cupo de cotizaciones por minuto
+CLOUDBEDS_QUOTE_PAUSE_MS=60000          # pausa de cotizaciones tras un 429
 ```
+
+### Latencia de la búsqueda
+
+`POST /booking/search` encadena una ida a Cloudbeds por la disponibilidad y una
+por cada tarifa para el precio final (carrito). Para que la primera búsqueda no
+pague toda la cadena:
+
+- **Keep-alive**: todas las llamadas a Cloudbeds reutilizan la conexión TLS.
+- **Stale-while-revalidate**: si el caché venció hace menos de
+  `CLOUDBEDS_CACHE_STALE_SERVE_MS`, se responde con él (`meta.revalidating=true`)
+  y se refresca en segundo plano. Búsquedas idénticas concurrentes comparten una
+  sola llamada.
+- **Cotizaciones sin bloquear**: la búsqueda responde en cuanto tiene la
+  disponibilidad. Las tarifas cuyo carrito todavía no contestó salen con
+  `priceStatus=SUBTOTAL` y la respuesta lleva `meta.quotesPending=true`; el front
+  vuelve a consultar (cache hit) hasta que llegan todas. Internamente, la Partner
+  API usa `waitForQuotes` para recibir el precio final en la misma respuesta.
+- Las cocheras no se cotizan y la tarifa más barata de cada tipo de unidad se
+  cotiza primero (alimenta el precio «Desde»).
 
 ---
 
@@ -103,7 +130,7 @@ Response (resumen):
   "checkout": "2026-05-18",
   "currencyCode": "ARS",
   "totalAvailable": 16,
-  "fromCache": false,
+  "meta": { "fromCache": false, "quotesPending": true },
   "rooms": [
     {
       "roomTypeId": "249030",

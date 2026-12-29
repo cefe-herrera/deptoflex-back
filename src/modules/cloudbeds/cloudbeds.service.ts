@@ -22,6 +22,29 @@ import { CalculateTotalsDto } from './dto/calculate-totals.dto';
 import { PrepareBookingDto } from './dto/prepare-booking.dto';
 import type { ExternalRequestLogContext } from './external-request.types';
 
+/** Estado de una cotización del carrito (compartida entre búsquedas concurrentes). */
+interface QuoteEntry {
+  promise: Promise<CalculateTotalsResult | null>;
+  /** true cuando el carrito ya respondió (bien o mal). */
+  settled: boolean;
+  result: CalculateTotalsResult | null;
+  expiresAt: number;
+}
+
+const PARKING_NAME_PATTERN = /\b(cocheras?|estacionamientos?|garages?|parking|box(es)?)\b/i;
+const LODGING_NAME_PATTERN =
+  /\b(depto|departamento|mono\s*ambiente|ambientes?|amb|studio|suite|habitaci[oó]n|dormitorio|loft|casa)\b/i;
+
+/**
+ * Habitación que es sólo una cochera, según su nombre (mismo criterio que el
+ * front, que las saca de los resultados de alojamiento). No vale la pena
+ * gastar cupo del carrito en cotizarlas.
+ */
+export function isParkingOnlyRoom(room: Pick<AvailableRoom, 'name' | 'title'>): boolean {
+  const text = [room.name, room.title].filter(Boolean).join(' ');
+  return PARKING_NAME_PATTERN.test(text) && !LODGING_NAME_PATTERN.test(text);
+}
+
 /**
  * Precio de la estadía para una unidad del plan, según el carrito de Cloudbeds
  * (`calculateTotals`) con la ocupación de la búsqueda.
@@ -49,6 +72,15 @@ export interface EnrichedRoom extends AvailableRoom, RoomStayPrice {
   }>;
 }
 
+export interface SearchAvailabilityOptions {
+  /**
+   * Esperar a todas las cotizaciones del carrito antes de responder (clientes
+   * máquina como la Partner API, que no pueden volver a consultar). Por
+   * defecto la búsqueda responde enseguida y marca `meta.quotesPending`.
+   */
+  waitForQuotes?: boolean;
+}
+
 export interface EnrichedAvailabilityResult {
   propertyId: string;
   propertyName: string;
@@ -73,9 +105,22 @@ export class CloudbedsService {
     @Inject(BOOKING_PROVIDER) private readonly provider: BookingProvider,
   ) {}
 
+  /** Búsquedas a Cloudbeds en curso por clave de caché (dedup de concurrentes). */
+  private readonly inflightSearches = new Map<string, Promise<AvailabilityResult>>();
+
+  /**
+   * Ventana en la que un resultado vencido se sirve igual mientras se refresca
+   * en segundo plano (stale-while-revalidate). Evita que el primer usuario
+   * después del TTL pague la ida a Cloudbeds.
+   */
+  private readonly staleServeMs = Number(
+    process.env.CLOUDBEDS_CACHE_STALE_SERVE_MS ?? 30 * 60 * 1000,
+  );
+
   async searchAvailability(
     dto: SearchAvailabilityDto,
     logContext?: ExternalRequestLogContext,
+    options: SearchAvailabilityOptions = {},
   ): Promise<EnrichedAvailabilityResult> {
     const currencyCode = (dto.currencyCode ?? 'ARS').toUpperCase();
     const lang = (dto.lang ?? 'es').toLowerCase();
@@ -86,12 +131,13 @@ export class CloudbedsService {
       where: { cloudbedsWidgetPropertyId: dto.propertyId, deletedAt: null },
     });
     if (!property) throw new NotFoundException('Property not found');
-    if (!property.cloudbedsWidgetPropertyId) {
+    const widgetPropertyId = property.cloudbedsWidgetPropertyId;
+    if (!widgetPropertyId) {
       throw new BadRequestException('Property has no Cloudbeds widget mapping');
     }
 
     const cacheKey = this.cache.buildKey({
-      propertyId: property.cloudbedsWidgetPropertyId,
+      propertyId: widgetPropertyId,
       checkin: dto.checkin,
       checkout: dto.checkout,
       currencyCode,
@@ -101,31 +147,49 @@ export class CloudbedsService {
     const cached = this.cache.get(cacheKey);
     if (cached) {
       this.logger.debug(`Availability cache hit for property ${property.id}`);
-      return this.buildEnrichedResponse(property, dto, cached, { fromCache: true });
+      return this.buildEnrichedResponse(property, dto, cached, { fromCache: true }, options);
+    }
+
+    // Stale-while-revalidate: si hay un resultado vencido hace poco se responde
+    // con ese y se refresca en segundo plano para la próxima búsqueda.
+    const recentlyExpired = this.cache.getStale(cacheKey, this.staleServeMs);
+    if (recentlyExpired) {
+      this.logger.debug(
+        `Availability cache stale for property ${property.id}; serving it and revalidating`,
+      );
+      void this.fetchAndCache(cacheKey, property.id, widgetPropertyId, dto, currencyCode, lang, logContext)
+        .catch((err) => {
+          this.logger.warn(
+            `Background revalidation failed for property ${property.id}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
+      return this.buildEnrichedResponse(
+        property,
+        dto,
+        recentlyExpired,
+        { fromCache: true, revalidating: true },
+        options,
+      );
     }
 
     this.logger.log(`Searching availability for property ${property.id}`);
 
     let result: AvailabilityResult;
     try {
-      result = await this.provider.searchAvailability({
-        propertyExternalId: property.cloudbedsWidgetPropertyId,
-        checkin: dto.checkin,
-        checkout: dto.checkout,
-        currencyCode,
-        lang,
-        adults: dto.adults,
-        children: dto.children,
-        logContext: { ...logContext, propertyId: property.id },
-      });
-      this.cache.set(cacheKey, result);
+      result = await this.fetchAndCache(
+        cacheKey, property.id, widgetPropertyId, dto, currencyCode, lang, logContext,
+      );
     } catch (err) {
       const staleCache = this.cache.getStale(cacheKey);
       if (staleCache) {
         this.logger.warn(
           `Cloudbeds unavailable for property ${property.id}; serving stale cache`,
         );
-        return this.buildEnrichedResponse(property, dto, staleCache, { fromCache: true, stale: true });
+        return this.buildEnrichedResponse(
+          property, dto, staleCache, { fromCache: true, stale: true }, options,
+        );
       }
 
       const snapshot = await this.snapshots.findLatestForSearch({
@@ -139,7 +203,9 @@ export class CloudbedsService {
         this.logger.warn(
           `Cloudbeds unavailable for property ${property.id}; serving latest snapshot`,
         );
-        return this.buildEnrichedResponse(property, dto, snapshot, { fromSnapshot: true, stale: true });
+        return this.buildEnrichedResponse(
+          property, dto, snapshot, { fromSnapshot: true, stale: true }, options,
+        );
       }
 
       throw err instanceof ServiceUnavailableException
@@ -147,16 +213,55 @@ export class CloudbedsService {
         : new ServiceUnavailableException('Booking engine unreachable');
     }
 
-    void this.snapshots.record({
-      propertyId: property.id,
-      checkin: dto.checkin,
-      checkout: dto.checkout,
-      currencyCode,
-      lang,
-      result,
-    });
+    return this.buildEnrichedResponse(property, dto, result, undefined, options);
+  }
 
-    return this.buildEnrichedResponse(property, dto, result);
+  /**
+   * Consulta Cloudbeds, guarda en caché y registra el snapshot. Si ya hay una
+   * búsqueda idéntica en curso se reutiliza su promesa en vez de duplicar la
+   * llamada (dos usuarios buscando lo mismo a la vez, o la revalidación en
+   * segundo plano mientras llega otra búsqueda).
+   */
+  private fetchAndCache(
+    cacheKey: string,
+    propertyId: string,
+    widgetPropertyId: string,
+    dto: SearchAvailabilityDto,
+    currencyCode: string,
+    lang: string,
+    logContext?: ExternalRequestLogContext,
+  ): Promise<AvailabilityResult> {
+    const inflight = this.inflightSearches.get(cacheKey);
+    if (inflight) return inflight;
+
+    const run = (async () => {
+      const result = await this.provider.searchAvailability({
+        propertyExternalId: widgetPropertyId,
+        checkin: dto.checkin,
+        checkout: dto.checkout,
+        currencyCode,
+        lang,
+        adults: dto.adults,
+        children: dto.children,
+        logContext: { ...logContext, propertyId },
+      });
+      this.cache.set(cacheKey, result);
+      void this.snapshots.record({
+        propertyId,
+        checkin: dto.checkin,
+        checkout: dto.checkout,
+        currencyCode,
+        lang,
+        result,
+      });
+      return result;
+    })();
+
+    this.inflightSearches.set(cacheKey, run);
+    void run
+      .finally(() => this.inflightSearches.delete(cacheKey))
+      .catch(() => undefined);
+    return run;
   }
 
   private async buildEnrichedResponse(
@@ -164,6 +269,7 @@ export class CloudbedsService {
     dto: SearchAvailabilityDto,
     result: AvailabilityResult,
     metaExtra?: Record<string, unknown>,
+    options: SearchAvailabilityOptions = {},
   ): Promise<EnrichedAvailabilityResult> {
     const currencyCode = (dto.currencyCode ?? 'ARS').toUpperCase();
     const lang = (dto.lang ?? 'es').toLowerCase();
@@ -171,11 +277,12 @@ export class CloudbedsService {
     // Si Cloudbeds no respondió la búsqueda (stale/snapshot) no intentamos el
     // carrito: el precio queda como subtotal.
     const skipQuotes = metaExtra?.stale === true;
-    const enrichedRooms = await this.attachStayPrices(
+    const { rooms: enrichedRooms, quotesPending } = await this.attachStayPrices(
       property.cloudbedsWidgetPropertyId,
       dto,
       withUnits,
       skipQuotes,
+      options.waitForQuotes === true,
     );
 
     return {
@@ -191,6 +298,9 @@ export class CloudbedsService {
       meta: {
         ...(result.meta ?? {}),
         ...(metaExtra ?? {}),
+        // true: hay cotizaciones del carrito en curso; el front vuelve a
+        // consultar y las toma del caché de cotizaciones.
+        quotesPending,
       },
     };
   }
@@ -287,31 +397,40 @@ export class CloudbedsService {
 
   // ── helpers ─────────────────────────────────────────────────────────────
 
-  /**
-   * Enrich Cloudbeds rooms with local Unit data (description, bedrooms, etc.)
-   * matched by `cloudbedsRoomTypeId`. Hides rooms with `remaining <= 0`.
-   */
   /** Cotizaciones del carrito por propiedad|rateId|fechas|moneda|ocupación. */
-  private readonly quoteCache = new Map<
-    string,
-    { value: Promise<CalculateTotalsResult | null>; expiresAt: number }
-  >();
+  private readonly quoteCache = new Map<string, QuoteEntry>();
   private readonly quoteTtlMs = Number(
     process.env.CLOUDBEDS_QUOTE_CACHE_TTL_MS ?? process.env.CLOUDBEDS_CACHE_TTL_MS ?? 5 * 60 * 1000,
   );
+  /**
+   * Una cotización fallida se recuerda poco tiempo: evita reintentarla en cada
+   * refetch del front y deja que una búsqueda posterior la vuelva a pedir.
+   */
+  private readonly quoteFailTtlMs = Number(process.env.CLOUDBEDS_QUOTE_FAIL_TTL_MS ?? 60_000);
+  /**
+   * Tiempo máximo que la búsqueda espera a las cotizaciones antes de responder.
+   * Con 0 responde enseguida: las tarifas sin cotizar salen como SUBTOTAL con
+   * `meta.quotesPending=true` y el front vuelve a consultar; para entonces las
+   * cotizaciones ya están en caché.
+   */
+  private readonly quoteWaitMs = Number(process.env.CLOUDBEDS_QUOTE_WAIT_MS ?? 0);
 
   /**
    * Agrega a cada tarifa su precio final según el carrito de Cloudbeds, para
    * una unidad y la ocupación de la búsqueda (default 2 adultos). Cloudbeds
    * aplica sus reglas de impuestos/tasas; acá no se recalcula nada. Si el
    * carrito falla o no confirma, la tarifa queda como SUBTOTAL.
+   *
+   * No bloquea la respuesta: dispara las cotizaciones que faltan y devuelve
+   * las que ya estén resueltas (ver `quoteWaitMs`), salvo con `waitForAll`.
    */
   private async attachStayPrices(
     widgetPropertyId: string | null,
     dto: SearchAvailabilityDto,
     rooms: Array<AvailableRoom & Pick<EnrichedRoom, 'localUnits'>>,
     skipQuotes: boolean,
-  ): Promise<EnrichedRoom[]> {
+    waitForAll: boolean,
+  ): Promise<{ rooms: EnrichedRoom[]; quotesPending: boolean }> {
     const subtotalOnly: RoomStayPrice = {
       priceStatus: 'SUBTOTAL',
       finalAmount: null,
@@ -319,7 +438,7 @@ export class CloudbedsService {
       taxesAndFees: [],
     };
     if (skipQuotes || !widgetPropertyId) {
-      return rooms.map((r) => ({ ...r, ...subtotalOnly }));
+      return { rooms: rooms.map((r) => ({ ...r, ...subtotalOnly })), quotesPending: false };
     }
 
     const currencyCode = (dto.currencyCode ?? 'ARS').toUpperCase();
@@ -327,47 +446,93 @@ export class CloudbedsService {
     const adults = dto.adults && dto.adults > 0 ? dto.adults : 2;
     const kids = dto.children ?? 0;
 
-    // "cheapest": una cotización por tipo de unidad (la tarifa de menor
-    // subtotal), para no exceder el rate limit de Cloudbeds en listados.
-    let toQuote: Set<AvailableRoom> | null = null;
-    if (dto.priceQuotes === 'cheapest') {
-      const cheapest = new Map<string, AvailableRoom>();
-      for (const r of rooms) {
-        if (!r.rateId || r.totalAmount == null) continue;
-        const prev = cheapest.get(r.roomTypeId);
-        if (!prev || r.totalAmount < (prev.totalAmount ?? Infinity)) cheapest.set(r.roomTypeId, r);
-      }
-      toQuote = new Set(cheapest.values());
+    const entries = new Map<AvailableRoom, QuoteEntry>();
+    for (const room of this.selectRatesToQuote(rooms, dto.priceQuotes)) {
+      const entry = this.quoteRate({
+        propertyExternalId: widgetPropertyId,
+        checkin: dto.checkin,
+        checkout: dto.checkout,
+        currencyCode,
+        lang,
+        rateId: room.rateId as string,
+        adults,
+        kids,
+      });
+      if (entry) entries.set(room, entry);
     }
 
-    return Promise.all(
-      rooms.map(async (room) => {
-        if (!room.rateId || room.totalAmount == null) return { ...room, ...subtotalOnly };
-        if (toQuote && !toQuote.has(room)) return { ...room, ...subtotalOnly };
-        const quote = await this.quoteRate({
-          propertyExternalId: widgetPropertyId,
-          checkin: dto.checkin,
-          checkout: dto.checkout,
-          currencyCode,
-          lang,
-          rateId: room.rateId,
-          adults,
-          kids,
-        });
-        if (!quote || quote.priceStatus !== 'FINAL') return { ...room, ...subtotalOnly };
-        return {
-          ...room,
-          priceStatus: 'FINAL' as const,
-          finalAmount: quote.grandTotal,
-          taxesAndFeesAmount: Math.round((quote.taxesTotal + quote.feesTotal) * 100) / 100,
-          taxesAndFees: [...quote.taxes, ...quote.fees]
-            .filter((t) => t.amount > 0)
-            .map((t) => ({ name: t.name, amount: t.amount })),
-        };
-      }),
-    );
+    const unsettled = [...entries.values()].filter((e) => !e.settled);
+    if (unsettled.length > 0) {
+      const all = Promise.all(unsettled.map((e) => e.promise));
+      if (waitForAll) await all;
+      else if (this.quoteWaitMs > 0) await this.waitAtMost(all, this.quoteWaitMs);
+    }
+
+    let quotesPending = false;
+    const enriched = rooms.map((room): EnrichedRoom => {
+      const entry = entries.get(room);
+      if (!entry) return { ...room, ...subtotalOnly };
+      if (!entry.settled) {
+        quotesPending = true;
+        return { ...room, ...subtotalOnly };
+      }
+      const quote = entry.result;
+      if (!quote || quote.priceStatus !== 'FINAL') return { ...room, ...subtotalOnly };
+      return {
+        ...room,
+        priceStatus: 'FINAL' as const,
+        finalAmount: quote.grandTotal,
+        taxesAndFeesAmount: Math.round((quote.taxesTotal + quote.feesTotal) * 100) / 100,
+        taxesAndFees: [...quote.taxes, ...quote.fees]
+          .filter((t) => t.amount > 0)
+          .map((t) => ({ name: t.name, amount: t.amount })),
+      };
+    });
+
+    return { rooms: enriched, quotesPending };
   }
 
+  /**
+   * Tarifas a cotizar, en el orden en que se mandan al carrito. Se saltean las
+   * cocheras y va primero la más barata de cada tipo de unidad: es la que
+   * alimenta el precio «Desde», así llega antes. Con priceQuotes=cheapest sólo
+   * se cotizan esas.
+   */
+  private selectRatesToQuote(
+    rooms: AvailableRoom[],
+    mode: SearchAvailabilityDto['priceQuotes'],
+  ): AvailableRoom[] {
+    const quotable = rooms.filter(
+      (r) => r.rateId && r.totalAmount != null && !isParkingOnlyRoom(r),
+    );
+    const cheapest = new Map<string, AvailableRoom>();
+    for (const r of quotable) {
+      const prev = cheapest.get(r.roomTypeId);
+      if (!prev || (r.totalAmount as number) < (prev.totalAmount ?? Infinity)) {
+        cheapest.set(r.roomTypeId, r);
+      }
+    }
+    const first = [...cheapest.values()];
+    if (mode === 'cheapest') return first;
+    const firstSet = new Set(first);
+    return [...first, ...quotable.filter((r) => !firstSet.has(r))];
+  }
+
+  private waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ms);
+    });
+    return Promise.race([promise.then(() => undefined), timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  /**
+   * Devuelve la cotización (en curso o resuelta) para una tarifa, disparándola
+   * si no está en caché. null si no se puede cotizar ahora (pausa por 429 o
+   * cupo por minuto agotado): la tarifa queda como SUBTOTAL.
+   */
   private quoteRate(q: {
     propertyExternalId: string;
     checkin: string;
@@ -377,13 +542,13 @@ export class CloudbedsService {
     rateId: string;
     adults: number;
     kids: number;
-  }): Promise<CalculateTotalsResult | null> {
+  }): QuoteEntry | null {
     const key = [
       q.propertyExternalId, q.rateId, q.checkin, q.checkout, q.currencyCode, q.adults, q.kids,
     ].join('|');
     const now = Date.now();
     const hit = this.quoteCache.get(key);
-    if (hit && hit.expiresAt > now) return hit.value;
+    if (hit && hit.expiresAt > now) return hit;
 
     if (this.quoteCache.size > 5000) {
       for (const [k, v] of this.quoteCache) if (v.expiresAt <= now) this.quoteCache.delete(k);
@@ -394,11 +559,17 @@ export class CloudbedsService {
     // pausa por un 429 o se agotó el cupo por minuto, la tarifa queda como
     // SUBTOTAL (sin cachear) y se reintenta en una búsqueda posterior.
     if (now < this.quotePausedUntil || !this.takeQuoteToken(now)) {
-      return Promise.resolve(null);
+      return null;
     }
 
+    const entry: QuoteEntry = {
+      promise: Promise.resolve(null),
+      settled: false,
+      result: null,
+      expiresAt: now + this.quoteTtlMs,
+    };
     // Se guarda la promesa para deduplicar búsquedas concurrentes.
-    const value = (async (): Promise<CalculateTotalsResult | null> => {
+    entry.promise = (async (): Promise<CalculateTotalsResult | null> => {
       try {
         const res = await this.provider.calculateTotals({
           propertyExternalId: q.propertyExternalId,
@@ -408,7 +579,9 @@ export class CloudbedsService {
           lang: q.lang,
           rates: [{ rateId: q.rateId, adults: q.adults, kids: q.kids }],
         });
-        return res ?? null;
+        entry.result = res ?? null;
+        if (!entry.result) entry.expiresAt = Date.now() + this.quoteFailTtlMs;
+        return entry.result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (/rate limited/i.test(message)) {
@@ -421,13 +594,15 @@ export class CloudbedsService {
             `Quote failed for rate ${q.rateId} (property ${q.propertyExternalId}): ${message}`,
           );
         }
-        // Un fallo no se cachea: la próxima búsqueda puede reintentar.
-        this.quoteCache.delete(key);
+        entry.result = null;
+        entry.expiresAt = Date.now() + this.quoteFailTtlMs;
         return null;
+      } finally {
+        entry.settled = true;
       }
     })();
-    this.quoteCache.set(key, { value, expiresAt: now + this.quoteTtlMs });
-    return value;
+    this.quoteCache.set(key, entry);
+    return entry;
   }
 
   /** Pausa de cotizaciones tras un 429 de Cloudbeds. */
@@ -446,6 +621,10 @@ export class CloudbedsService {
     return true;
   }
 
+  /**
+   * Enrich Cloudbeds rooms with local Unit data (description, bedrooms, etc.)
+   * matched by `cloudbedsRoomTypeId`. Hides rooms with `remaining <= 0`.
+   */
   private async enrichWithLocalUnits(
     propertyId: string,
     rooms: AvailableRoom[],
