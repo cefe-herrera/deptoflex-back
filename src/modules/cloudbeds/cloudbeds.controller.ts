@@ -11,7 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { SkipThrottle, Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { Public } from '../../common/decorators/public.decorator';
 import {
@@ -44,6 +44,9 @@ function requestLogContext(
 @ApiTags('Booking (Cloudbeds)')
 @ApiBearerAuth('access-token')
 @UseGuards(ThrottlerGuard)
+// Solo aplica el contador `booking` de cada ruta: sin esto también cuentan
+// `auth` (20/min) y `global` (100/min), y el límite real era 20/min.
+@SkipThrottle({ auth: true, global: true })
 @Controller()
 export class CloudbedsController {
   constructor(
@@ -53,13 +56,13 @@ export class CloudbedsController {
   ) {}
 
   @Public()
-  @Throttle({ booking: { limit: 30, ttl: 60_000 } })
+  @Throttle({ booking: { limit: 120, ttl: 60_000 } })
   @Post('booking/search')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Buscar disponibilidad y tarifas en Cloudbeds (público)',
     description:
-      'Consulta el booking engine público de Cloudbeds para una propiedad local mapeada y devuelve habitaciones disponibles con tarifas, fotos, amenities, comparación con OTAs (si está disponible) y mapeo a unidades locales. Cachea resultados 5-15 min y persiste un snapshot de auditoría. Solo lectura: para concretar la reserva se debe usar `POST /reservation-intents` y redirigir al motor oficial. Rate-limited a 30 req/min.',
+      'Consulta el booking engine público de Cloudbeds para una propiedad local mapeada y devuelve habitaciones disponibles con tarifas, fotos, amenities, comparación con OTAs (si está disponible) y mapeo a unidades locales. Cachea resultados 5-15 min y persiste un snapshot de auditoría. Solo lectura: para concretar la reserva se debe usar `POST /reservation-intents` y redirigir al motor oficial. Rate-limited a 120 req/min por IP.',
   })
   searchAvailability(
     @Body() dto: SearchAvailabilityDto,
