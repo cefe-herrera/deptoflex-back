@@ -1,9 +1,11 @@
 import { Controller, Get, Post, Query } from '@nestjs/common';
 import { AdminService } from './admin.service';
 import { AdminDashboardService } from './admin-dashboard.service';
+import { AdminMonitoringService } from './admin-monitoring.service';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { AdminDashboardQueryDto, SyncCloudbedsQueryDto } from './dto/admin-dashboard-query.dto';
+import { AdminMonitoringQueryDto } from './dto/admin-monitoring-query.dto';
 
 @ApiTags('Admin')
 @ApiBearerAuth('access-token')
@@ -13,6 +15,7 @@ export class AdminController {
   constructor(
     private adminService: AdminService,
     private dashboardService: AdminDashboardService,
+    private monitoringService: AdminMonitoringService,
   ) {}
 
   @Get('stats')
@@ -32,6 +35,16 @@ export class AdminController {
   })
   getDashboard(@Query() query: AdminDashboardQueryDto) {
     return this.dashboardService.getDashboard(query);
+  }
+
+  @Get('monitoring')
+  @ApiOperation({
+    summary: 'Monitoreo de integraciones',
+    description:
+      'Salud de las llamadas al motor de Cloudbeds (errores, bloqueos, volumen), noches con disponibilidad pero sin alojamiento para reservar, y reservas/webhooks de partners trabados. Incluye la lista de problemas detectados.',
+  })
+  getMonitoring(@Query() query: AdminMonitoringQueryDto) {
+    return this.monitoringService.getMonitoring(query.period);
   }
 
   @Post('dashboard/sync-cloudbeds')
